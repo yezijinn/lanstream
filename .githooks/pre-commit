@@ -1,0 +1,17 @@
+#!/bin/sh
+# LanStream pre-commit checks. No Node/npm required.
+set -e
+
+# 1. Whitespace errors in staged changes.
+git diff --cached --check -- . ':(exclude)third_party'
+
+# 2. Product name must be LanStream everywhere in the shipped tree.
+old_name="Ether""Stream"
+if git grep --cached -n -I "$old_name" -- . ':(exclude).githooks' >/dev/null 2>&1; then
+  echo "ERROR: old product name remains in staged files:" >&2
+  git grep --cached -n -I "$old_name" -- . ':(exclude).githooks' >&2
+  exit 1
+fi
+
+# 3. Compile the single exe. bin/ is ignored; this does not change dist/.
+cmd.exe //c "scripts\\build.bat"

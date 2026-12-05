@@ -1,0 +1,26 @@
+# Build output
+/bin/
+*.obj
+*.pdb
+*.ilk
+*.res
+*.exp
+*.map
+
+# Local config and logs
+/config.ini
+*.log
+
+# Workflow and test artifacts
+/.agent-workflow/
+/test/
+
+# Unused third-party directory
+/third_party/cppwinrt/
+
+# Archives
+*.zip
+
+# System files
+Thumbs.db
+desktop.ini

@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LanStream 界面 Mockup</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --canvas:#F4F6FA; --surface:#FFFFFF; --surface2:#EDF1F7;
+    --text:#1A2230; --text2:#66748A; --border:#DCE2EC;
+    --primary:#1F6FEB; --primary-hover:#1A5FD0;
+    --success:#1B8F5A; --warning:#B26A00; --danger:#C4342B; --info:#2B6CB0;
+  }
+  body { background:#E7EBF2; color:var(--text);
+    font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+    font-size:13px; line-height:1.5; padding:24px; }
+  .page-label { font-size:15px; font-weight:600; margin:0 0 10px 2px; }
+  .page-label small { font-weight:400; color:var(--text2); font-size:12px; margin-left:8px; }
+  .canvas { width:1280px; height:800px; background:var(--canvas);
+    border:1px solid #C8D1E0; margin:0 auto 32px; position:relative;
+    display:flex; flex-direction:column; overflow:hidden; }
+
+  /* 标题栏 */
+  .titlebar { height:48px; flex:none; background:var(--surface);
+    border-bottom:1px solid var(--border); display:flex; align-items:center;
+    padding:0 16px; gap:12px; }
+  .brand { font-size:15px; font-weight:600; }
+  .role-badge { font-size:11px; color:var(--primary); background:#E8F1FE;
+    border-radius:4px; padding:2px 8px; }
+  .tb-status { margin-left:auto; display:flex; align-items:center; gap:8px;
+    color:var(--text2); font-size:12px; }
+  .tb-status .sdot { width:8px; height:8px; border-radius:50%; background:var(--success); }
+  .winbtns { display:flex; gap:14px; color:var(--text2); font-size:13px; margin-left:16px; }
+
+  /* 页签 */
+  .tabs { height:44px; flex:none; background:var(--surface); display:flex;
+    align-items:stretch; padding:0 16px; gap:8px; border-bottom:1px solid var(--border); }
+  .tab { padding:0 18px; display:flex; align-items:center; font-size:13px;
+    color:var(--text2); border-bottom:2px solid transparent; }
+  .tab.on { color:var(--primary); font-weight:600; border-bottom-color:var(--primary); }
+  .tab.disabled { opacity:.45; }
+  .tab.shortcut { margin-left:auto; font-size:11px; color:#98A4B6; }
+
+  .content { flex:1; padding:24px; overflow:hidden; }
+  .statusbar { height:28px; flex:none; background:var(--surface);
+    border-top:1px solid var(--border); display:flex; align-items:center;
+    padding:0 16px; gap:16px; color:var(--text2); font-size:11px; }
+  .statusbar span:last-child { margin-left:auto; }
+
+  /* 通用 */
+  .card { background:var(--surface); border:1px solid var(--border);
+    border-radius:8px; padding:16px; }
+  .card-title { font-size:13px; font-weight:600; margin-bottom:12px; }
+  .btn { height:36px; padding:0 18px; border-radius:6px; font-size:13px;
+    display:inline-flex; align-items:center; justify-content:center;
+    border:1px solid var(--border); background:var(--surface); color:var(--text);
+    font-family:inherit; cursor:default; }
+  .btn.primary { background:var(--primary); color:#fff; border-color:var(--primary); font-weight:600; }
+  .btn.ghost { border-color:transparent; background:transparent; color:var(--primary); }
+  .btn.sm { height:30px; padding:0 12px; font-size:12px; }
+  .row { display:flex; gap:16px; }
+  .muted { color:var(--text2); }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:1px; }
+  .g{background:var(--success)} .y{background:var(--warning)} .r{background:var(--danger)}
+  .gray{background:#9AA7B8} .b{background:var(--info)}
+
+  /* 向导 */
+  .wiz { display:flex; flex-direction:column; height:100%; }
+  .wiz-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+  .wiz-head .t { font-size:18px; font-weight:600; }
+  .wiz-head .sub { color:var(--text2); font-size:12px; margin-left:8px; }
+  .steps { display:flex; gap:6px; margin:14px 0 22px; }
+  .step { flex:1; height:4px; border-radius:2px; background:var(--border); }
+  .step.on { background:var(--primary); }
+  .step.done { background:#93B8F5; }
+  .role-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .role-card { background:var(--surface); border:1.5px solid var(--border);
+    border-radius:8px; padding:22px; height:200px; }
+  .role-card.sel { border-color:var(--primary); background:#F7FAFF; }
+  .role-card .ic { width:40px; height:40px; border-radius:8px; background:#E8F1FE;
+    color:var(--primary); display:flex; align-items:center; justify-content:center;
+    font-size:20px; margin-bottom:14px; }
+  .role-card h3 { font-size:15px; margin-bottom:8px; }
+  .role-card p { font-size:12px; color:var(--text2); line-height:1.7; }
+  .role-card .tag { display:inline-block; margin-top:14px; font-size:11px;
+    color:var(--primary); border:1px solid #BBD4FB; border-radius:4px; padding:1px 6px; }
+  .notice { display:flex; align-items:flex-start; gap:10px; background:#FFF8E8;
+    border:1px solid #F3DFAF; border-left:3px solid var(--warning);
+    border-radius:6px; padding:12px 14px; margin-top:18px; font-size:12px; }
+  .notice .ic { color:var(--warning); font-weight:700; }
+  .wiz-foot { margin-top:auto; display:flex; align-items:center; gap:12px; }
+  .wiz-foot .skip { margin-left:auto; }
+
+  /* 运行页 */
+  .run { display:grid; grid-template-columns: 1.05fr 1fr; grid-template-rows:auto 1fr; gap:16px; height:100%; }
+  .info-card { grid-column:1; grid-row:1; }
+  .stat-card { grid-column:2; grid-row:1 / span 2; }
+  .preview-card { grid-column:1; grid-row:2; display:flex; flex-direction:column; }
+  .kv { display:grid; grid-template-columns:76px 1fr; row-gap:8px; font-size:12px; }
+  .kv .k { color:var(--text2); }
+  .kv .v { color:var(--text); }
+  .preview-box { flex:1; margin-top:12px; border:1px solid var(--border); border-radius:6px;
+    background-color:#F7F9FC;
+    background-image:linear-gradient(#E9EEF6 1px,transparent 1px),linear-gradient(90deg,#E9EEF6 1px,transparent 1px);
+    background-size:32px 32px; display:flex; align-items:center; justify-content:center;
+    position:relative; overflow:hidden; }
+  .preview-box::after { content:""; position:absolute; width:68%; height:68%;
+    background:radial-gradient(circle at 40% 35%,#CBD8EC,#E4ECF7 60%,#D7E1EF);
+    border:1px solid #C5D2E6; border-radius:4px; }
+  .preview-label { position:absolute; z-index:1; background:#FFFFFFE6; border:1px solid var(--border);
+    border-radius:4px; padding:4px 10px; font-size:11px; color:var(--text2); }
+  .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px 12px; }
+  .stat { border-bottom:1px solid #EFF2F7; padding-bottom:10px; }
+  .stat .lab { font-size:11px; color:var(--text2); }
+  .stat .num { font-family:Consolas,monospace; font-size:20px; font-weight:600; line-height:1.3; }
+  .stat .num small { font-size:11px; font-weight:400; color:var(--text2); margin-left:3px; }
+  .divider { border-top:1px solid var(--border); margin:16px 0; }
+  .mini-title { font-size:11px; color:var(--text2); margin-bottom:10px; }
+  .stage { display:grid; grid-template-columns:1fr 1fr; gap:10px 12px; font-size:12px; }
+  .stage span:last-child { text-align:right; font-family:Consolas,monospace; }
+  .banner { border-left:3px solid var(--warning); background:#FFF8E8;
+    padding:10px 12px; border-radius:6px; font-size:12px; margin-bottom:12px; }
+  .banner.err { border-left-color:var(--danger); background:#FFF0EF; }
+  .banner b { display:block; margin-bottom:2px; }
+  .banner .next { color:var(--text2); }
+  .banner .acts { margin-top:8px; display:flex; gap:8px; }
+  .ops { margin-top:14px; display:flex; gap:10px; align-items:center; }
+  .ops .hint { margin-left:auto; font-size:11px; color:var(--text2); }
+
+  /* 诊断页 */
+  .diag { display:grid; grid-template-columns: 1fr 1fr; gap:16px; height:100%; }
+  .diag-list { overflow:hidden; }
+  .diag-bar { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+  .diag-bar .last { margin-left:auto; font-size:11px; color:var(--text2); }
+  .ditem { display:flex; align-items:center; gap:10px; padding:10px 8px;
+    border-bottom:1px solid #EFF2F7; font-size:12px; }
+  .ditem.sel { background:#E8F1FE; border-radius:6px; }
+  .ditem .res { margin-left:auto; font-size:11px; font-weight:600; }
+  .res.pass{color:var(--success)} .res.warn{color:var(--warning)} .res.fail{color:var(--danger)}
+  .detail h3 { font-size:15px; margin-bottom:14px; }
+  .dline { display:grid; grid-template-columns:60px 1fr; gap:8px; font-size:12px; margin-bottom:12px; }
+  .dline .k { color:var(--text2); }
+  .safety { margin-top:20px; border:1px solid #F3DFAF; background:#FFF8E8;
+    border-radius:6px; padding:12px; font-size:12px; color:#7A5200; }
+</style>
+</head>
+<body>
+
+<!-- ============ 1. 首次向导 第 1 步 ============ -->
+<div class="page-label">① 首次向导 · 第 1 步<small>选角色（canvas 1280×800）</small></div>
+<div class="canvas">
+  <div class="titlebar">
+    <span class="brand">LanStream</span>
+    <span class="role-badge">首次设置</span>
+    <span class="tb-status"><i class="sdot" style="background:var(--gray)"></i>未配置</span>
+    <span class="winbtns">— □ ×</span>
+  </div>
+  <div class="tabs">
+    <div class="tab disabled">运行</div><div class="tab disabled">诊断</div>
+    <div class="tab disabled">设置</div>
+    <div class="tab shortcut">Alt+1..3 切换</div>
+  </div>
+  <div class="content">
+    <div class="wiz">
+      <div class="wiz-head"><span class="t">这台电脑做什么？</span><span class="sub">第 1 步 / 共 3 步</span></div>
+      <div class="steps">
+        <div class="step on"></div><div class="step"></div><div class="step"></div>
+      </div>
+      <div class="role-grid">
+        <div class="role-card sel">
+          <div class="ic">⇧</div><h3>发送端</h3>
+          <p>采集屏幕中心的画面，压缩后发送给另一台电脑。<br>适合接在游戏或画面源那台电脑上。</p>
+          <span class="tag">已选中</span>
+        </div>
+        <div class="role-card">
+          <div class="ic">⇩</div><h3>接收端</h3>
+          <p>接收画面，写入共享内存，供 AI 程序读取。<br>适合接在推理或显示那台电脑上。</p>
+        </div>
+      </div>
+      <div class="notice"><span class="ic">!</span><div>
+        另一台电脑请选择<b>相反角色</b>，连接方式保持一致。<br>
+        先在接收端点「开始接收」，再到发送端点「开始发送」。
+      </div></div>
+      <div class="wiz-foot">
+        <button class="btn primary">下一步</button>
+        <span class="muted" style="font-size:11px">← / → 选择，Enter 继续</span>
+        <button class="btn ghost skip">跳过向导，进入运行</button>
+      </div>
+    </div>
+  </div>
+  <div class="statusbar"><span>配置文件：尚未创建</span><span>按 Esc 退出向导</span><span>v1.0 · GPL-3.0</span></div>
+</div>
+
+<!-- ============ 2. 发送端运行页 ============ -->
+<div class="page-label">② 发送端运行页<small>含预览、统计、状态、低 FPS 提示</small></div>
+<div class="canvas">
+  <div class="titlebar">
+    <span class="brand">LanStream</span>
+    <span class="role-badge">发送端</span>
+    <span class="tb-status"><i class="sdot"></i>运行中 · 00:48</span>
+    <span class="winbtns">— □ ×</span>
+  </div>
+  <div class="tabs">
+    <div class="tab on">运行</div><div class="tab">诊断</div>
+    <div class="tab">设置</div>
+    <div class="tab shortcut">Alt+1..3 · Space</div>
+  </div>
+  <div class="content">
+    <div class="run">
+      <div class="card info-card">
+        <div class="card-title">连接信息</div>
+        <div class="kv">
+          <span class="k">连接方式</span><span class="v">网线直连（ETHER）</span>
+          <span class="k">网卡</span><span class="v">2.5G 以太网 · 已连接</span>
+          <span class="k">目标 MAC</span><span class="v">3C:7C:3F:2A:91:0D</span>
+          <span class="k">分片大小</span><span class="v">8000 字节</span>
+          <span class="k">端口</span><span class="v">4456（修改请到设置）</span>
+        </div>
+        <div class="ops">
+          <button class="btn primary">停止发送</button>
+          <button class="btn">暂停</button>
+          <span class="hint">采集中心 640×640 区域</span>
+        </div>
+      </div>
+
+      <div class="card preview-card">
+        <div class="card-title">画面预览 <span class="muted" style="font-weight:400">640×640</span></div>
+        <div class="preview-box"><span class="preview-label">实时画面 · 采集正常</span></div>
+      </div>
+
+      <div class="card stat-card">
+        <div class="card-title">运行状态 <span class="muted" style="font-weight:400;font-size:11px">每 2 秒刷新</span></div>
+        <div class="banner">
+          <b><span class="dot y"></span>FPS 偏低：源端画面静止</b>
+          <span class="next">这不是编码或发送慢。移动窗口、播放视频或进入游戏后会自动恢复。</span>
+        </div>
+        <div class="stat-grid">
+          <div class="stat"><div class="lab">FPS</div><div class="num">2.1<small>/ 240</small></div></div>
+          <div class="stat"><div class="lab">已发帧</div><div class="num">101</div></div>
+          <div class="stat"><div class="lab">已发字节</div><div class="num">2.0<small>MB</small></div></div>
+          <div class="stat"><div class="lab">丢帧</div><div class="num">0</div></div>
+        </div>
+        <div class="divider"></div>
+        <div class="mini-title">各阶段耗时（平均）</div>
+        <div class="stage">
+          <span>读回</span><span>0.4 ms</span>
+          <span>排队</span><span>0.1 ms</span>
+          <span>编码</span><span>2.1 ms</span>
+          <span>发送</span><span>0.9 ms</span>
+          <span>采集间隔</span><span style="color:var(--warning)">476.0 ms</span>
+          <span>抖动</span><span>3.8 ms</span>
+        </div>
+        <div class="divider"></div>
+        <div class="mini-title">正常态示例：无红色横幅时，此处显示「发送正常 · 未发现丢帧」。</div>
+      </div>
+    </div>
+  </div>
+  <div class="statusbar"><span>配置文件：C:\...\config.ini</span><span>ETHER · EtherType 0x88B5</span><span>v1.0 · GPL-3.0</span></div>
+</div>
+
+<!-- ============ 3. 诊断页 ============ -->
+<div class="page-label">③ 诊断页<small>一键检查 · 原因 + 下一步</small></div>
+<div class="canvas">
+  <div class="titlebar">
+    <span class="brand">LanStream</span>
+    <span class="role-badge">接收端</span>
+    <span class="tb-status"><i class="sdot" style="background:var(--gray)"></i>就绪</span>
+    <span class="winbtns">— □ ×</span>
+  </div>
+  <div class="tabs">
+    <div class="tab">运行</div><div class="tab on">诊断</div>
+    <div class="tab">设置</div>
+    <div class="tab shortcut">Alt+1..3 · F5</div>
+  </div>
+  <div class="content">
+    <div class="diag">
+      <div class="card diag-list">
+        <div class="diag-bar">
+          <button class="btn primary">开始检查</button>
+          <span class="last">上次检查：12:18:32</span>
+        </div>
+        <div class="ditem sel"><span class="dot g"></span>配置文件<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot r"></span>管理员权限<span class="res fail">未通过</span></div>
+        <div class="ditem"><span class="dot g"></span>Npcap 加载<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot y"></span>网卡链路<span class="res warn">警告</span></div>
+        <div class="ditem"><span class="dot g"></span>巨型帧设置<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot r"></span>端口 4456 占用<span class="res fail">未通过</span></div>
+        <div class="ditem"><span class="dot g"></span>防火墙放行<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot y"></span>两端协议与端口<span class="res warn">警告</span></div>
+        <div class="ditem"><span class="dot g"></span>crop 一致<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot g"></span>共享内存<span class="res pass">通过</span></div>
+        <div class="ditem"><span class="dot g"></span>JPEG 库<span class="res pass">通过</span></div>
+      </div>
+      <div class="card">
+        <h3>管理员权限 <span class="r" style="border-radius:4px;padding:1px 6px;font-size:11px;color:#fff">未通过</span></h3>
+        <div class="dline"><span class="k">是什么</span><span>当前程序没有管理员权限。</span></div>
+        <div class="dline"><span class="k">为什么</span><span>网线直连（ETHER）需要打开原始网卡，系统要求管理员权限。当前令牌完整性级别不足。</span></div>
+        <div class="dline"><span class="k">下一步</span><span>关闭本程序，右键 exe 选「以管理员身份运行」，再回来点「开始检查」。</span></div>
+        <div class="dline"><span class="k">详情</span><span class="muted" style="font-family:Consolas,monospace">Win32 错误=5 · Npcap 打开网卡失败</span></div>
+        <div style="display:flex;gap:8px;margin:6px 0 4px">
+          <button class="btn sm">复制错误信息</button><button class="btn sm">导出日志</button>
+        </div>
+        <div class="safety">
+          安全提示：UDP 模式不校验源 IP，也没有认证。任何能到达端口的程序都能发帧。<br>
+          请只在隔离的内网使用，跨网段请加 VPN 或 ACL。
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="statusbar"><span>配置文件：C:\...\config.ini</span><span>发现 2 项未通过 · 2 项警告</span><span>v1.0 · GPL-3.0</span></div>
+</div>
+
+</body>
+</html>

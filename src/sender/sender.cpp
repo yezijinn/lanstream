@@ -1,0 +1,1629 @@
+﻿// ether_stream/sender/sender.cpp
+// 用途：DXGI Desktop Duplication 抓屏 → 中心裁剪 → JPEG → 原始以太网帧推流。
+// 入口：runSender（单 exe 由 wWinMain 按 --engine sender 分派）；旧控制台 argv[1] 仍兼容。
+// 依赖：d3d11/dxgi、libjpeg-turbo(turbojpeg)、wpcap.dll(Npcap 动态加载)、ws2_32/iphlpapi。
+// 配置节：[Sender] protocol/port/adapter_guid/target_ip/target_mac/crop/fps/quality/max_payload。
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define _WIN32_WINNT 0x0A00
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <shellapi.h>
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <dxgi1_2.h>
+#include <dxgi1_5.h>
+#include <wrl/client.h>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dxguid.lib")
+
+#include <turbojpeg.h>
+
+#include "..\common\protocol.h"
+#include "..\common\npcap_loader.h"
+#include "..\common\errors.h"
+#include "..\common\udp_socket.h"
+#include "..\common\ini_reader.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <queue>
+#include <share.h>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr int kMaxFragCount = 4096;         // 单帧最大分片数；与接收端上限一致
+constexpr size_t kMaxFrameBytes = 8u * 1024u * 1024u; // 单帧上限 8MB；与接收端一致
+constexpr int kMinQuality = 30;             // JPEG 画质下限（1-100）；保证可读性
+constexpr double kStatsIntervalMs = 2000.0; // 统计打印间隔，单位毫秒
+constexpr int kCropMin = 16;                // 裁剪最小边长，单位像素；过小无意义
+constexpr int kCropMax = 4096;              // 裁剪最大边长，单位像素；受 staging 纹理限制
+constexpr int kFpsMax = 1000;               // 帧率上限，单位帧/秒；防止定时溢出
+constexpr int kMaxPayloadMin = 64;          // 单分片载荷下限，单位字节
+constexpr int kMaxPayloadMax = 9000;        // 单分片载荷上限，单位字节；常规 MTU 需 ≤1472
+constexpr size_t kUdpRawMax = 60000;        // UDP 单包裸 JPEG 上限，单位字节；留 5507B 余量到 65507
+
+inline uint64_t steadyMs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+inline uint64_t steadyUs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// 延迟测试专用：设置 ETHER_LATENCY_LOG 后，每帧记录采集 QPC 时间。
+// 不影响正常启动；同一台机器上可与接收端 publish QPC 直接相减。
+static FILE* g_latencyLog = nullptr;
+
+// DXGI_ERROR_SESSION_DISCONNECTED（RDP 会话断开）；旧 SDK 头文件可能未定义。
+constexpr HRESULT kDxgiSessionDisconnected = static_cast<HRESULT>(0x887A0028u);
+
+struct FgWindowInfo {
+    std::wstring title;
+    DWORD pid = 0;
+    RECT rect{};
+    bool fullscreen = false;
+};
+
+FgWindowInfo getForegroundInfo() {
+    FgWindowInfo info;
+    HWND hwnd = ::GetForegroundWindow();
+    if (!hwnd) return info;
+    ::GetWindowThreadProcessId(hwnd, &info.pid);
+    int len = ::GetWindowTextLengthW(hwnd);
+    if (len > 0) {
+        // GetWindowTextLengthW 不含结尾 NUL；GetWindowTextW 最多写 nMaxCount 个字符（含 NUL）。
+        // 必须预留 len+1，写完后再缩回 len，否则末字符 NUL 越界写。
+        info.title.resize(static_cast<size_t>(len) + 1);
+        ::GetWindowTextW(hwnd, &info.title[0], static_cast<int>(info.title.size()));
+        info.title.resize(static_cast<size_t>(len));
+    }
+    ::GetWindowRect(hwnd, &info.rect);
+    HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && ::GetMonitorInfoW(mon, &mi)) {
+        const RECT& r = mi.rcMonitor;
+        info.fullscreen = info.rect.left <= r.left + 2 && info.rect.top <= r.top + 2
+            && info.rect.right >= r.right - 2 && info.rect.bottom >= r.bottom - 2;
+    }
+    return info;
+}
+
+// 16x16 网格采样，不做全帧扫描；全部采样点亮度≤10 才判定为黑帧。
+inline bool isBlackSample(const uint8_t* bgra, int w, int h, int pitch) {
+    if (!bgra || w <= 0 || h <= 0 || pitch <= 0) return false;
+    constexpr int kGrid = 16;
+    for (int gy = 0; gy < kGrid; ++gy) {
+        int y = (h - 1) * gy / (kGrid - 1);
+        const uint8_t* row = bgra + static_cast<size_t>(y) * pitch;
+        for (int gx = 0; gx < kGrid; ++gx) {
+            int x = (w - 1) * gx / (kGrid - 1);
+            const uint8_t* p = row + static_cast<size_t>(x) * 4;
+            int v = std::max({static_cast<int>(p[0]), static_cast<int>(p[1]),
+                              static_cast<int>(p[2])});
+            if (v > 10) return false;
+        }
+    }
+    return true;
+}
+
+class FatalError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+void logLine(const char* fmt, ...);
+
+struct Config {
+    std::string adapterGuid;
+    std::string targetIp;
+    std::string targetMac;
+    std::string protocol = ether_stream::kProtocolEther;  // ether|udp，缺省 ether
+    uint16_t    port = ether_stream::kDefaultPort;        // UDP 目标端口
+    int crop = 640;
+    int fps = 240;
+    int quality = 100;
+    uint32_t maxPayload = ether_stream::kDefaultMaxPayload;
+    bool udpRaw = false;  // true=UDP 单包裸 JPEG（兼容 OBS/OBS）；false=LSTR 分片
+    bool isUdp() const { return protocol == ether_stream::kProtocolUdp; }
+};
+
+std::string toUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring toWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+std::wstring exeDirW() {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    std::wstring p(path);
+    size_t pos = p.find_last_of(L"\\/");
+    return pos == std::wstring::npos ? L".\\" : p.substr(0, pos + 1);
+}
+
+// 实际使用的配置路径（argv[1] 或 exe 同目录），供下游错误信息显示，避免误报 bin/config.ini。
+static std::wstring g_configPathW;
+// 引擎模式配置覆盖（GUI 自派生传入绝对路径；宽字符原样保留，路径含中文/空格也能正确定位）。
+static std::wstring g_engineConfigOverrideW;
+std::wstring exeDirW(); // 前向声明
+
+Config loadConfig() {
+    std::wstring path = exeDirW() + L"config.ini";
+    // 用宽字符命令行解析，避免 CRT 把中文路径按 ANSI/UTF-8 误解码。
+    int wargc = 0;
+    LPWSTR* wargv = ::CommandLineToArgvW(::GetCommandLineW(), &wargc);
+    if (!g_engineConfigOverrideW.empty()) path = g_engineConfigOverrideW;
+    else if (wargv && wargc > 1 && wargv[1] && wargv[1][0]) {
+        std::vector<wchar_t> full(32768);
+        std::wstring raw = wargv[1];
+        DWORD n = ::GetFullPathNameW(raw.c_str(), static_cast<DWORD>(full.size()), full.data(), nullptr);
+        if (n > 0 && n < full.size()) path.assign(full.data(), n);
+        else path = raw;
+    }
+    if (wargv) ::LocalFree(wargv);
+    g_configPathW = path;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        char range[64];
+        snprintf(range, sizeof(range), "文件须存在且为 GBK/ANSI 或 UTF-8 无 BOM/BOM ini");
+        es::err::config(path, "Sender", "config.ini", "文件不存在", range,
+                        "回控制面板选【1 配置向导】生成 config.ini，或确认启动参数指向正确的 ini 文件。");
+        throw FatalError("找不到配置文件：" + es::err::wideToUtf8(path));
+    }
+
+    // BOM 容错：UTF-8 BOM（记事本常见）必须正确解析，禁止读空键后静默回退默认协议。
+    // UTF-16 BOM 明确报错退出（编码不被支持），不静默改配置。
+    std::string pathUtf8 = es::err::wideToUtf8(path);
+    IniReader ini(pathUtf8);
+    if (!ini.loaded()) {
+        es::err::config(path, "Sender", "config.ini", "无法读取",
+                        ini.error().c_str(), "确认文件未被占用且有读取权限。");
+        throw FatalError("无法读取配置文件：" + pathUtf8);
+    }
+    if (ini.hasUtf16Bom()) {
+        es::err::config(path, "Sender", "config.ini", "UTF-16 BOM",
+                        "仅支持 GBK/ANSI 或 UTF-8（含 BOM）ini",
+                        "请用控制面板【1 配置向导】另存为 ANSI/GBK 或 UTF-8 无 BOM 后重试。");
+        throw FatalError("配置文件编码不被支持（UTF-16 BOM）：" + pathUtf8);
+    }
+
+    auto getStr = [&](std::initializer_list<const wchar_t*> keys) -> std::string {
+        for (const wchar_t* key : keys) {
+            std::string s = ini.get("Sender", es::err::wideToUtf8(key).c_str(), "");
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) continue;
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+        }
+        return {};
+    };
+    auto getInt = [&](std::initializer_list<const wchar_t*> keys, int def) -> int {
+        for (const wchar_t* key : keys) {
+            std::string s = getStr({key});
+            if (s.empty()) continue;
+            errno = 0;
+            char* end = nullptr;
+            long long v = std::strtoll(s.c_str(), &end, 10);
+            const bool bad = (end == s.c_str()) || (end && *end != '\0') ||
+                             errno == ERANGE || v < 0 || v > INT_MAX;
+            if (bad) {
+                std::string keyName = es::err::wideToUtf8(key);
+                es::err::config(path, "Sender", keyName.c_str(), s.c_str(),
+                                "非负整数（例如 640）",
+                                "改回整数，或运行控制面板选【1 配置向导】重新生成。");
+                return def;
+            }
+            return static_cast<int>(v);
+        }
+        return def;
+    };
+
+    Config c;
+    c.adapterGuid = getStr({L"adapter_guid", L"AdapterGuid"});
+    c.targetIp = getStr({L"target_ip", L"TargetIp"});
+    c.targetMac = getStr({L"target_mac", L"TargetMac"});
+    // protocol 缺省 ether：旧 config 无此项仍按 ETHER 工作，不回归。
+    std::string proto = getStr({L"protocol", L"Protocol"});
+    for (char& ch : proto) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!proto.empty()) c.protocol = proto;
+    if (c.protocol != ether_stream::kProtocolEther &&
+        c.protocol != ether_stream::kProtocolUdp) {
+        es::err::config(path, "Sender", "protocol", proto.c_str(),
+                        "ether|udp（留空=ether）",
+                        "回控制面板【1 配置向导】重选连接方式；或直接改 config.ini。");
+        c.protocol = ether_stream::kProtocolEther;
+    }
+    int port = getInt({L"port", L"Port"}, static_cast<int>(ether_stream::kDefaultPort));
+    if (port < 1 || port > 65535) {
+        char cur[32], range[64];
+        snprintf(cur, sizeof(cur), "%d", port);
+        snprintf(range, sizeof(range), "1..65535，默认 %u",
+                 static_cast<unsigned>(ether_stream::kDefaultPort));
+        es::err::config(path, "Sender", "port", cur, range,
+                        "回控制面板【1 配置向导】重填，或直接编辑 config.ini [Sender] port。");
+        port = ether_stream::kDefaultPort;
+    }
+    c.port = static_cast<uint16_t>(port);
+
+    // UDP 裸 JPEG：默认关，保持已验证的 LSTR 分片行为；向导默认写 0，
+    // 需要 OBS / OBS 接收时可改 1。JPEG>60000B 时仍自动回退分片。
+    int udpRaw = getInt({L"udp_raw", L"UdpRaw"}, 0);
+    if (udpRaw != 0 && udpRaw != 1) {
+        char cur[32];
+        snprintf(cur, sizeof(cur), "%d", udpRaw);
+        es::err::config(path, "Sender", "udp_raw", cur, "0|1（0=分片，1=裸 JPEG）",
+                        "回控制面板【1 配置向导】重填；或改 config.ini [Sender] udp_raw。");
+        udpRaw = 0;
+    }
+    c.udpRaw = (udpRaw == 1);
+
+    c.crop = getInt({L"crop", L"Crop"}, 640);
+    c.fps = getInt({L"fps", L"Fps"}, 240);
+    c.quality = getInt({L"quality", L"Quality"}, 100);
+    int mp = getInt({L"max_payload", L"MaxPayload"}, static_cast<int>(ether_stream::kDefaultMaxPayload));
+    c.maxPayload = static_cast<uint32_t>(mp);
+
+    // 合法范围集中定义：与 README/config.ini 注释保持一致（P1-8）。
+    auto checkInt = [&](const wchar_t* key, int value, int lo, int hi, int def) -> int {
+        if (value >= lo && value <= hi) return value;
+        char cur[32], range[64];
+        snprintf(cur, sizeof(cur), "%d", value);
+        snprintf(range, sizeof(range), "%d..%d，留空用默认 %d", lo, hi, def);
+        es::err::config(path, "Sender", es::err::wideToUtf8(key).c_str(), cur, range,
+                        "用控制面板【1 配置向导】重填，或直接编辑 config.ini 的 [Sender] 节。");
+        return def;
+    };
+
+    c.crop = checkInt(L"crop", c.crop, kCropMin, kCropMax, 640);
+    c.fps = checkInt(L"fps", c.fps, 0, kFpsMax, 240);
+    c.quality = checkInt(L"quality", c.quality, 1, 100, 100);
+    c.maxPayload = static_cast<uint32_t>(
+        checkInt(L"max_payload", static_cast<int>(c.maxPayload),
+                 kMaxPayloadMin, kMaxPayloadMax, 1400));
+    return c;
+}
+
+std::string lower(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string normalizeGuid(const std::string& s) {
+    std::string r;
+    for (char ch : s) {
+        if (ch == '{' || ch == '}' || ch == ' ' || ch == '\t') continue;
+        r.push_back(ch);
+    }
+    return lower(r);
+}
+
+bool parseMac(const std::string& text, std::array<uint8_t, 6>& out) {
+    std::string hex;
+    for (unsigned char ch : text) {
+        if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+            hex.push_back(static_cast<char>(ch));
+        }
+    }
+    if (hex.size() != 12) return false;
+    for (int i = 0; i < 6; ++i) {
+        out[i] = static_cast<uint8_t>(strtoul(hex.substr(i * 2, 2).c_str(), nullptr, 16));
+    }
+    return true;
+}
+
+std::string macToString(const std::array<uint8_t, 6>& m) {
+    char buf[32] = {};
+    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+             m[0], m[1], m[2], m[3], m[4], m[5]);
+    return buf;
+}
+
+// 从 pcap 名 \Device\NPF_{GUID} 中提取花括号内的 GUID，与 AdapterName 匹配。
+std::array<uint8_t, 6> resolveLocalMac(const std::string& pcapName) {
+    std::string target;
+    size_t l = pcapName.find('{');
+    size_t r = pcapName.find('}', l == std::string::npos ? 0 : l);
+    if (l != std::string::npos && r != std::string::npos) {
+        target = normalizeGuid(pcapName.substr(l, r - l + 1));
+    }
+    if (target.empty()) {
+        throw FatalError("无法从所选 Npcap 网卡名提取 GUID：" + pcapName
+                         + "。下一步：控制面板【1 配置向导】重新选择网卡。");
+    }
+    ULONG size = 0;
+    DWORD rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                                    nullptr, nullptr, &size);
+    if (rc != ERROR_BUFFER_OVERFLOW) {
+        es::err::win32("GetAdaptersAddresses(查询长度)", rc,
+                       "运行控制面板【6 一键诊断】检查管理员权限与 Npcap。");
+        throw FatalError("获取网卡列表长度失败");
+    }
+    std::vector<uint8_t> buffer(size);
+    auto* head = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                              nullptr, head, &size);
+    if (rc != NO_ERROR) {
+        es::err::win32("GetAdaptersAddresses(读取网卡列表)", rc,
+                       "以管理员身份重新运行控制面板；仍失败运行【6 一键诊断】。");
+        throw FatalError("获取网卡列表失败");
+    }
+    for (auto* a = head; a; a = a->Next) {
+        if (!a->AdapterName) continue;
+        if (normalizeGuid(std::string(a->AdapterName)) != target) continue;
+        if (a->PhysicalAddressLength != 6) {
+            throw FatalError("所选 AdapterGuid 对应网卡的 MAC 地址长度异常，拒绝伪造地址");
+        }
+        std::array<uint8_t, 6> mac{};
+        memcpy(mac.data(), a->PhysicalAddress, 6);
+        return mac;
+    }
+    throw FatalError("未找到 AdapterGuid 对应的网卡，无法获取源 MAC 地址。"
+                     "下一步：控制面板【2 配置向导】重新选择网卡，或运行【6 一键诊断】。");
+}
+
+// 按 adapter_guid（Npcap 名或纯 GUID）解析网卡的 IPv4，用于 UDP 绑定。
+// 留空 GUID 时返回空串，表示由 OS 路由自动选出口。
+static std::string resolveAdapterIPv4(const std::string& adapterGuid,
+                                       const std::string& configPath) {
+    std::string target = normalizeGuid(adapterGuid);
+    // Npcap 名是 \Device\NPF_{GUID}，GetAdaptersAddresses 的 AdapterName 只有 {GUID}；
+    // 比较前统一成纯 GUID，避免 UDP 模式误报“找不到网卡”。
+    const size_t npf = target.rfind("npf_");
+    if (npf != std::string::npos) target = target.substr(npf + 4);
+    if (target.empty()) return {};
+    ULONG size = 0;
+    DWORD rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                                     nullptr, nullptr, &size);
+    if (rc != ERROR_BUFFER_OVERFLOW) {
+        es::err::win32("GetAdaptersAddresses(查询UDP绑定网卡)", rc,
+                       "运行控制面板【6 一键诊断】；或清空 adapter_guid 走 OS 默认路由。");
+        return {};
+    }
+    std::vector<uint8_t> buf(size);
+    auto* head = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                               nullptr, head, &size);
+    if (rc != NO_ERROR) {
+        es::err::win32("GetAdaptersAddresses(读取UDP绑定网卡)", rc,
+                       "清空 adapter_guid 走 OS 默认路由后重试。");
+        return {};
+    }
+    for (auto* a = head; a; a = a->Next) {
+        if (!a->AdapterName) continue;
+        if (normalizeGuid(std::string(a->AdapterName)) != target) continue;
+        std::string linkLocal;
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            auto* sa = reinterpret_cast<sockaddr_in*>(u->Address.lpSockaddr);
+            if (u->Address.iSockaddrLength >= sizeof(sockaddr_in) &&
+                sa->sin_family == AF_INET) {
+                char ip[INET_ADDRSTRLEN] = {};
+                inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+                // 优先非 169.254/16 的地址；只有链路本地地址时才回退使用。
+                const uint32_t host = ntohl(sa->sin_addr.s_addr);
+                if ((host & 0xFFFF0000u) == 0xA9FE0000u) {
+                    if (linkLocal.empty()) linkLocal = ip;
+                    continue;
+                }
+                return std::string(ip);
+            }
+        }
+        if (!linkLocal.empty()) return linkLocal;
+        es::err::config(configPath, "Sender", "adapter_guid",
+                        adapterGuid.c_str(), "对应网卡须有 IPv4 地址且已启用",
+                        "回控制面板【1 配置向导】重选网卡；或清空 adapter_guid 走 OS 默认路由。");
+        return {};
+    }
+    es::err::config(configPath, "Sender", "adapter_guid", adapterGuid.c_str(),
+                    "须存在于本机网卡列表（运行控制面板【2 查看网卡】确认）",
+                    "回控制面板【1 配置向导】重选网卡；或清空 adapter_guid 走 OS 默认路由。");
+    return {};
+}
+
+// 按实际链路速率选最快且 OperStatus=Up 的网卡（不依赖描述字符串）。
+// 用 pcap 名中的 GUID 关联 IP_ADAPTER_ADDRESSES.AdapterName。
+// 返回空串表示速率查询失败或全部网卡非 Up，调用方回退描述匹配并给警告。
+static std::string fastestByLinkSpeed(Npcap::pcap_if* devs) {
+    ULONG size = 0;
+    DWORD rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                                    nullptr, nullptr, &size);
+    if (rc != ERROR_BUFFER_OVERFLOW) return {};
+    std::vector<uint8_t> buf(size);
+    auto* head = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_ALL_INTERFACES,
+                              nullptr, head, &size);
+    if (rc != NO_ERROR) return {};
+    // 只认真实以太网口：IfType=6 且 MAC 6 字节。排除 Meta Tunnel/WAN Miniport 等虚拟网卡的虚假高速率。
+    // (小写 GUID -> TransmitLinkSpeed[bit/s], OperStatus)
+    std::vector<std::pair<std::string, std::pair<ULONG64, DWORD>>> speeds;
+    for (auto* a = head; a; a = a->Next) {
+        if (!a->AdapterName) continue;
+        if (a->IfType != 6 /* IF_TYPE_ETHERNET_CSMACD */) continue;
+        if (a->PhysicalAddressLength != 6) continue;
+        if (a->TransmitLinkSpeed == 0) continue;
+        speeds.push_back({normalizeGuid(a->AdapterName),
+                          {a->TransmitLinkSpeed, a->OperStatus}});
+    }
+    std::string best;
+    ULONG64 bestSpeed = 0;
+    for (auto* d = devs; d; d = d->next) {
+        if (!d->name || (d->flags & 0x1) != 0) continue; // 跳过 loopback
+        std::string nm(d->name);
+        size_t l = nm.find('{');
+        size_t r = nm.find('}', l == std::string::npos ? 0 : l);
+        if (l == std::string::npos || r == std::string::npos) continue;
+        std::string g = normalizeGuid(nm.substr(l, r - l + 1));
+        for (const auto& kv : speeds) {
+            if (kv.first != g) continue;
+            if (kv.second.second != 1 /* IfOperStatusUp */) break;
+            if (kv.second.first > bestSpeed) {
+                bestSpeed = kv.second.first;
+                best = d->name;
+            }
+            break;
+        }
+    }
+    return best;
+}
+
+std::wstring exeDirW(); // 前向声明：使配置错误可给出绝对路径
+
+// 供 resolveTargetMac 生成实际配置文件绝对路径（而非固定 bin/config.ini）。
+std::wstring cfgPathForError() {
+    if (!g_configPathW.empty()) return g_configPathW;
+    return exeDirW() + L"config.ini";
+}
+
+std::array<uint8_t, 6> resolveTargetMac(const Config& c) {
+    if (!c.targetMac.empty()) {
+        std::array<uint8_t, 6> mac{};
+        if (!parseMac(c.targetMac, mac)) {
+            char cur[128];
+            snprintf(cur, sizeof(cur), "%.100s", c.targetMac.c_str());
+            es::err::config(cfgPathForError(), "Sender", "target_mac", cur,
+                            "6 组十六进制，格式 XX:XX:XX:XX:XX:XX",
+                            "运行【1 配置向导】重新扫描对端 MAC，或手工填写对端网卡物理地址。");
+            throw FatalError("[Sender] target_mac 格式无效");
+        }
+        return mac;
+    }
+    if (c.targetIp.empty()) {
+        es::err::config(cfgPathForError(), "Sender", "target_ip/target_mac", "(均为空)",
+                        "至少填写 target_mac 或 target_ip 之一",
+                        "运行【1 配置向导】填写对端 MAC/IP。");
+        throw FatalError("[Sender] target_ip 与 target_mac 不能同时为空");
+    }
+    unsigned long ip = inet_addr(c.targetIp.c_str());
+    if (ip == INADDR_NONE) {
+        char cur[64];
+        snprintf(cur, sizeof(cur), "%.60s", c.targetIp.c_str());
+        es::err::config(cfgPathForError(), "Sender", "target_ip", cur,
+                        "合法 IPv4 地址，如 192.168.1.20",
+                        "运行【1 配置向导】重新填写对端 IP。");
+        throw FatalError("[Sender] target_ip 不是合法 IPv4 地址");
+    }
+    ULONG mac[2] = {0, 0};
+    ULONG len = 6;
+    DWORD rc = SendARP(ip, 0, reinterpret_cast<PULONG>(mac), &len);
+    if (rc != NO_ERROR || len < 6) {
+        es::err::win32("SendARP(解析目标 MAC)", rc,
+                       "检查 target_ip 是否直连可达、网线/防火墙；或手工填写 [Sender] target_mac。");
+        throw FatalError("SendARP 解析目标 MAC 失败");
+    }
+    std::array<uint8_t, 6> out{};
+    memcpy(out.data(), mac, 6);
+    return out;
+}
+
+class JpegCompressor {
+public:
+    JpegCompressor() : handle_(tjInitCompress()) {
+        if (!handle_) {
+            es::err::log("[错误] 对象=JPEG压缩器 原因=turbojpeg tjInitCompress 返回空句柄"
+                         "（DLL 缺失或不兼容）。下一步：确认 third_party/libjpeg-turbo/bin 中存在 turbojpeg.dll。");
+            throw FatalError("JPEG 压缩器初始化失败 (tjInitCompress)");
+        }
+        outBuf_ = tjAlloc(initialCapacity());
+        if (!outBuf_) {
+            tjDestroy(handle_);
+            handle_ = nullptr;
+            es::err::log("[错误] 对象=JPEG输出缓冲 原因=tjAlloc 分配 %lu 字节失败（内存不足）"
+                         "。下一步：关闭其他程序释放内存后重试。", initialCapacity());
+            throw FatalError("JPEG 输出缓冲分配失败 (tjAlloc)");
+        }
+        outCap_ = initialCapacity();
+    }
+    ~JpegCompressor() {
+        if (outBuf_) tjFree(outBuf_);
+        if (handle_) tjDestroy(handle_);
+    }
+    JpegCompressor(const JpegCompressor&) = delete;
+    JpegCompressor& operator=(const JpegCompressor&) = delete;
+
+    int compress(const unsigned char* src, int w, int pitch, int h,
+                 int quality, unsigned long& outSize) {
+        unsigned long size = outCap_;
+        unsigned char* buf = outBuf_;
+        int rc = tjCompress2(handle_, src, w, pitch, h, TJPF_BGRA,
+                             &buf, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+        if (rc != 0) return rc;
+        if (buf != outBuf_) {
+            tjFree(outBuf_);
+            outBuf_ = buf;
+            outCap_ = std::max<unsigned long>(size * 2, initialCapacity());
+        }
+        outSize = size;
+        return 0;
+    }
+    const unsigned char* outBuf() const noexcept { return outBuf_; }
+    const char* lastError() const noexcept { return tjGetErrorStr2(handle_); }
+
+private:
+    static constexpr unsigned long initialCapacity() noexcept {
+        return 1024UL * 1024UL;
+    }
+    tjhandle handle_ = nullptr;
+    unsigned char* outBuf_ = nullptr;
+    unsigned long outCap_ = 0;
+};
+
+struct App {
+    Config cfg;
+    std::array<uint8_t, 6> srcMac{};
+    std::array<uint8_t, 6> dstMac{};
+    Npcap::pcap_t* pcapHandle = nullptr;
+    Npcap* np = nullptr;
+    ether_stream::UdpSender udp;   // UDP 模式独占；ETHER 模式不使用
+    std::string bindIp;            // UDP 模式按 adapter_guid 解析出的本地 IPv4（留空走路由）
+
+    std::atomic<bool> quit{false};
+    std::atomic<bool> encodeRunning{false};
+    std::atomic<bool> captureReady{false};
+    std::atomic<bool> captureDone{false};
+    std::atomic<DWORD> captureTid{0};
+
+    std::mutex consoleMtx;
+    std::mutex errorMtx;
+    std::string captureError;
+
+    struct Task {
+        std::vector<uint8_t> bgra;
+        int w = 0;
+        int h = 0;
+        int pitch = 0;
+        uint32_t seq = 0;
+        uint64_t captureUs = 0;  // 采集到达 QPC，用于端到端延迟测试
+        uint64_t enqueueUs = 0;  // 入队时刻，用于 queue 阶段耗时
+    };
+    std::mutex queueMtx;
+    std::condition_variable queueCv;
+    std::queue<Task> queue;  // 容量 1：只保留最新帧
+    // 采集/编码双线程复用 BGRA 缓冲，避免每帧 1.6MB 堆分配。
+    std::mutex recycleMtx;
+    std::vector<uint8_t> recycleBgra;
+    std::atomic<uint32_t> frameSeq{0};
+
+    std::atomic<uint64_t> sentFrames{0};
+    std::atomic<uint64_t> wireBytes{0};
+    std::atomic<uint64_t> dropped{0};   // 队列覆盖/编码/发送失败
+    std::atomic<uint64_t> skipped{0};   // 目标帧率主动节流，不算丢失
+
+    struct StageStat {
+        std::atomic<uint64_t> us{0};
+        std::atomic<uint64_t> cnt{0};
+    };
+    StageStat readbackStat;
+    StageStat queueStat;
+    StageStat encodeStat;
+    StageStat sendStat;
+    StageStat captureStat;       // 相邻到达帧间隔（采集间隔）
+    StageStat captureJitterStat; // 抖动 = |实测间隔 - 目标间隔|
+    std::atomic<uint64_t> lastArrivalUs{0};
+
+    // 黑帧诊断（仅采集线程访问）
+    uint64_t lastBlackSampleUs = 0;
+    uint64_t blackStartUs = 0;
+    bool lastFrameWasBlack = false;
+    bool blackLogged = false;
+
+    // 热路径限频状态（P0-1）
+    es::err::RateState jpegFailRate;
+    es::err::RateState jpegBigRate;
+    es::err::RateState sendFailRate;
+    es::err::RateState mapFailRate;
+    es::err::RateState cropBorderRate;
+    std::atomic<uint64_t> cropBorderSig{0};  // 黑边提示签名：源尺寸/黑边变化时只提示一次
+
+    std::thread encodeThread;
+    std::thread captureThread;
+};
+
+inline void addStat(App::StageStat& s, uint64_t us) {
+    s.us.fetch_add(us);
+    s.cnt.fetch_add(1);
+}
+
+// 编码线程用完的 BGRA 缓冲回到采集线程；只在容量变大时替换，避免抖动。
+inline void recycleBgra(App& app, std::vector<uint8_t>&& buf) {
+    if (buf.capacity() < 64u * 1024u) return;
+    std::lock_guard<std::mutex> lk(app.recycleMtx);
+    if (buf.capacity() > app.recycleBgra.capacity()) {
+        app.recycleBgra = std::move(buf);
+    }
+}
+
+App* g_app = nullptr;
+
+void logLine(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[1024] = {};
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (g_app) {
+        std::lock_guard<std::mutex> lk(g_app->consoleMtx);
+        fputs(buf, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    } else {
+        fputs(buf, stdout);
+        fputc('\n', stdout);
+        fflush(stdout);
+    }
+}
+
+BOOL WINAPI ctrlHandler(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        if (g_app) g_app->quit = true;
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+void encodeLoop(App& app, JpegCompressor& jpeg) {
+    // 分片容量与帧上限同时生效：接收端最多 8MB / 4096 片。
+    const size_t fragMax = std::min<size_t>(
+        kMaxFrameBytes, static_cast<size_t>(kMaxFragCount) * app.cfg.maxPayload);
+    // 裸 JPEG 单包不占分片容量；不能因为 max_payload 小而提前降质/丢帧。
+    const size_t maxJpeg = (app.cfg.isUdp() && app.cfg.udpRaw)
+        ? std::max(fragMax, kUdpRawMax) : fragMax;
+    std::vector<uint8_t> packet(34u + app.cfg.maxPayload);
+    std::vector<uint8_t> udpPacket(sizeof(ether_stream::FrameHeader) + app.cfg.maxPayload);
+    const uint16_t etherType = htons(static_cast<u_short>(ether_stream::kEtherType));
+    const bool isUdp = app.cfg.isUdp();
+
+    while (app.encodeRunning.load()) {
+        App::Task task;
+        {
+            std::unique_lock<std::mutex> lk(app.queueMtx);
+            app.queueCv.wait(lk, [&app]() {
+                return !app.encodeRunning.load() || !app.queue.empty();
+            });
+            if (!app.encodeRunning.load()) break;
+            if (app.queue.empty()) continue;
+            task = std::move(app.queue.front());
+            app.queue.pop();
+        }
+        // 无论正常发送还是 continue 退出，都把 BGRA 缓冲还给采集线程。
+        struct BgraRecycler {
+            App& app;
+            App::Task& task;
+            ~BgraRecycler() { recycleBgra(app, std::move(task.bgra)); }
+        } bgraRecycler{app, task};
+        uint64_t nowUs = steadyUs();
+        if (task.enqueueUs && nowUs > task.enqueueUs) {
+            addStat(app.queueStat, nowUs - task.enqueueUs);
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        unsigned long jpegSize = 0;
+        int quality = app.cfg.quality;
+        int rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
+                               quality, jpegSize);
+        if (rc == 0 && jpegSize > maxJpeg) {
+            int step = jpegSize > maxJpeg * 2 ? 10 : 5;
+            while (rc == 0 && jpegSize > maxJpeg && quality > kMinQuality) {
+                quality -= step;
+                if (quality < kMinQuality) quality = kMinQuality;
+                rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
+                                   quality, jpegSize);
+            }
+        }
+        uint64_t encUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+        addStat(app.encodeStat, encUs);
+
+        if (rc != 0) {
+            app.dropped.fetch_add(1);
+            // 热路径：复用 jpegFailRate 限频，避免编码失败时同步刷屏阻塞编码线程。
+            es::err::logRate(app.jpegFailRate,
+                "[错误] 帧序号=%u 对象=%s 原因=%s。下一步：检查 crop 与画质设置；运行控制面板【6 一键诊断】。",
+                task.seq, "JPEG压缩",
+                jpeg.lastError() ? jpeg.lastError() : "tjCompress2 返回非零");
+            continue;
+        }
+        if (jpegSize == 0 || jpegSize > maxJpeg) {
+            app.dropped.fetch_add(1);
+            es::err::logRate(app.jpegBigRate,
+                "[警告] 帧序号=%u JPEG=%lu 字节超过单帧上限（%zu 字节 / %d 片，画质已降到 q=%d）。"
+                "下一步：调小 [Sender] crop 或运行【1 配置向导】降低分辨率。",
+                task.seq, jpegSize, maxJpeg, kMaxFragCount, quality);
+            continue;
+        }
+
+        // UDP 裸 JPEG：一帧一 datagram，无 LSTR 头；兼容 OBS/OBS 的 --raw。
+        // 仅在 JPEG ≤ 60000B 时使用；超过则回退 LSTR 分片，避免超过 IPv4 65507。
+        if (isUdp && app.cfg.udpRaw && jpegSize <= kUdpRawMax) {
+            uint64_t sendT0 = steadyUs();
+            bool ok = app.udp.sendTo(app.cfg.targetIp, app.cfg.port,
+                                     jpeg.outBuf(), jpegSize,
+                                     app.sendFailRate);
+            if (ok) {
+                app.wireBytes.fetch_add(static_cast<uint64_t>(jpegSize));
+            } else {
+                app.dropped.fetch_add(1);
+            }
+            addStat(app.sendStat, steadyUs() - sendT0);
+            app.sentFrames.fetch_add(ok ? 1 : 0);
+            continue;
+        }
+
+        uint16_t fragCount = static_cast<uint16_t>(
+            (jpegSize + app.cfg.maxPayload - 1) / app.cfg.maxPayload);
+        if (fragCount == 0) fragCount = 1;
+
+        uint64_t sendT0 = steadyUs();
+        bool sendOk = true;
+        for (uint16_t i = 0; i < fragCount; ++i) {
+            size_t offset = static_cast<size_t>(i) * app.cfg.maxPayload;
+            size_t payload = std::min<size_t>(app.cfg.maxPayload,
+                                              static_cast<size_t>(jpegSize) - offset);
+            if (isUdp) {
+                // UDP datagram = FrameHeader(20B) + payload（无 14B 以太网头）。
+                // 复用同一缓冲，避免每片堆分配（4K/大 crop 时片数可达数千）。
+                ether_stream::FrameHeader fh{};
+                fh.magic = ether_stream::kFrameMagic;
+                fh.frame_seq = task.seq;
+                fh.frag_index = i;
+                fh.frag_count = fragCount;
+                fh.frame_size = static_cast<uint32_t>(jpegSize);
+                fh.payload_size = static_cast<uint32_t>(payload);
+                memcpy(udpPacket.data(), &fh, sizeof(fh));
+                memcpy(udpPacket.data() + sizeof(fh), jpeg.outBuf() + offset, payload);
+                const int total = static_cast<int>(sizeof(fh) + payload);
+                if (total > 65507) {
+                    app.dropped.fetch_add(1);
+                    es::err::logRate(app.sendFailRate,
+                        "[错误] 帧序号=%u 分片序号=%u/%u UDP 数据报长度=%d 超过 IPv4 上限 65507，已丢弃。"
+                        "下一步：减小 [Sender] max_payload（UDP 建议1200）。",
+                        task.seq, i, fragCount, total);
+                    sendOk = false;
+                    break;
+                }
+                if (!app.udp.sendTo(app.cfg.targetIp, app.cfg.port,
+                                     udpPacket.data(), static_cast<size_t>(total),
+                                     app.sendFailRate)) {
+                    app.dropped.fetch_add(1);
+                    sendOk = false;
+                    break;
+                }
+                app.wireBytes.fetch_add(total);
+                continue;
+            }
+
+            memcpy(packet.data(), app.dstMac.data(), 6);
+            memcpy(packet.data() + 6, app.srcMac.data(), 6);
+            memcpy(packet.data() + 12, &etherType, 2);
+
+            ether_stream::FrameHeader fh{};
+            fh.magic = ether_stream::kFrameMagic;
+            fh.frame_seq = task.seq;
+            fh.frag_index = i;
+            fh.frag_count = fragCount;
+            fh.frame_size = static_cast<uint32_t>(jpegSize);
+            fh.payload_size = static_cast<uint32_t>(payload);
+            memcpy(packet.data() + 14, &fh, sizeof(fh));
+            memcpy(packet.data() + 34, jpeg.outBuf() + offset, payload);
+
+            int total = static_cast<int>(34 + payload);
+            int sendRc = app.np->sendpacket(app.pcapHandle, packet.data(), total);
+            if (sendRc != 0) {
+                app.dropped.fetch_add(1);
+                const char* raw = app.np->geterr
+                    ? app.np->geterr(app.pcapHandle) : nullptr;
+                es::err::logRate(app.sendFailRate,
+                    "[错误] 帧序号=%u 分片序号=%u/%u pcap_sendpacket 失败：返回码=%d "
+                    "pcap错误=%s 目标MAC=%s。下一步：控制面板【6 一键诊断】，以管理员身份重启发送端；检查网卡/网线。",
+                    task.seq, i, fragCount, sendRc,
+                    es::err::pcapWin32Detail(raw).c_str(),
+                    macToString(app.dstMac).c_str());
+                sendOk = false;
+                break;
+            }
+            app.wireBytes.fetch_add(total);
+        }
+        addStat(app.sendStat, steadyUs() - sendT0);
+        app.sentFrames.fetch_add(sendOk ? 1 : 0);
+    }
+}
+
+void captureMain(App& app) {
+    app.captureTid = GetCurrentThreadId();
+
+    try {
+        // ---------- 1. 枚举适配器/输出，定位主显示器 ----------
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = ::CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(hr) || !factory) {
+            es::err::hresult("CreateDXGIFactory1", hr,
+                             "DXGI 运行时缺失或显卡驱动不支持 Desktop Duplication",
+                             "更新显卡驱动；运行控制面板【6 一键诊断】；确认远程桌面会话已连接。");
+            throw FatalError("创建 DXGI 工厂失败");
+        }
+
+        HMONITOR primary = ::MonitorFromWindow(::GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+        ComPtr<IDXGIAdapter1> chosenAdapter;
+        ComPtr<IDXGIOutput> chosenOutput;
+        for (UINT ai = 0; ; ++ai) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            for (UINT oi = 0; ; ++oi) {
+                ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                output->GetDesc(&od);
+                if (od.AttachedToDesktop && od.Monitor == primary) {
+                    chosenAdapter = adapter;
+                    chosenOutput = output;
+                    break;
+                }
+            }
+            if (chosenOutput) break;
+        }
+        if (!chosenOutput) {
+            // 主显示器未匹配时，回退到第一个已连接输出。
+            for (UINT ai = 0; !chosenOutput; ++ai) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+                for (UINT oi = 0; ; ++oi) {
+                    ComPtr<IDXGIOutput> output;
+                    if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                    DXGI_OUTPUT_DESC od{};
+                    output->GetDesc(&od);
+                    if (od.AttachedToDesktop) {
+                        chosenAdapter = adapter;
+                        chosenOutput = output;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!chosenOutput) {
+            throw FatalError("未找到主显示器的 DXGI 输出，无法启动 Desktop Duplication");
+        }
+
+        DXGI_OUTPUT_DESC outDesc{};
+        chosenOutput->GetDesc(&outDesc);
+        UINT screenW = static_cast<UINT>(outDesc.DesktopCoordinates.right
+                                         - outDesc.DesktopCoordinates.left);
+        UINT screenH = static_cast<UINT>(outDesc.DesktopCoordinates.bottom
+                                         - outDesc.DesktopCoordinates.top);
+        if (screenW == 0 || screenH == 0) {
+            throw FatalError("主显示器分辨率异常（0×0），无法启动采集");
+        }
+        logLine("[信息] DXGI 主显示器：%ls，%ux%u，输出=%ls",
+                outDesc.DeviceName, screenW, screenH,
+                outDesc.DeviceName);
+
+        // ---------- 2. 在拥有主输出的适配器上创建 D3D11 设备 ----------
+        ComPtr<ID3D11Device> device;
+        ComPtr<ID3D11DeviceContext> ctx;
+        D3D_FEATURE_LEVEL featureLevel{};
+        hr = ::D3D11CreateDevice(chosenAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                 D3D11_SDK_VERSION, device.GetAddressOf(),
+                                 &featureLevel, ctx.GetAddressOf());
+        if (FAILED(hr) || !device) {
+            // 指定适配器创建失败时，回退默认硬件设备。
+            hr = ::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
+                                     D3D11_SDK_VERSION, device.GetAddressOf(),
+                                     &featureLevel, ctx.GetAddressOf());
+        }
+        if (FAILED(hr) || !device || !ctx) {
+            es::err::hresult("D3D11CreateDevice", hr,
+                             "显卡驱动不支持 D3D11 或设备已被移除",
+                             "更新显卡驱动；确认未在远程桌面断开会话中启动；重插显示器后重试。");
+            throw FatalError("D3D11 设备创建失败");
+        }
+
+        // ---------- 3. 中心裁剪/黑边填充用的 staging 纹理（固定 crop×crop） ----------
+        // 始终按 crop×crop 输出；源不足时居中放置，四周补黑边。
+        UINT cropW = static_cast<UINT>(std::max(app.cfg.crop, 1));
+        UINT cropH = cropW;
+        UINT stagingW = cropW;
+        UINT stagingH = cropH;
+        D3D11_TEXTURE2D_DESC sd{};
+        sd.Width = stagingW;
+        sd.Height = stagingH;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        hr = device->CreateTexture2D(&sd, nullptr, &staging);
+        if (FAILED(hr) || !staging) {
+            es::err::hresult("CreateTexture2D(staging)", hr,
+                             "尺寸超出显卡上限或显存不足",
+                             "调小 [Sender] crop（≤屏幕短边）后重试；关闭占用显存的程序。");
+            throw FatalError("创建 staging 纹理失败");
+        }
+
+        // ---------- 4. 建立 Desktop Duplication（优先 DuplicateOutput1，回退 DuplicateOutput） ----------
+        ComPtr<IDXGIOutputDuplication> duplication;
+
+        auto buildDuplication = [&](const char* phase, const char* reasonText) -> bool {
+            int attempts = 0;
+            int backoff = 0;
+            HRESULT lastHr = DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+            for (int i = 0; i < 8 && !app.quit.load(); ++i) {
+                duplication.Reset();
+                backoff = (i == 0) ? 0 : std::min(1000, 25 << (i - 1));
+                if (backoff) ::Sleep(backoff);
+                ++attempts;
+
+                ComPtr<IDXGIOutput5> out5;
+                if (SUCCEEDED(chosenOutput.As(&out5))) {
+                    DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    lastHr = out5->DuplicateOutput1(device.Get(), 0, 1, &fmt, &duplication);
+                } else {
+                    lastHr = DXGI_ERROR_UNSUPPORTED;
+                }
+                if (FAILED(lastHr) || !duplication) {
+                    ComPtr<IDXGIOutput1> out1;
+                    if (SUCCEEDED(chosenOutput.As(&out1))) {
+                        lastHr = out1->DuplicateOutput(device.Get(), &duplication);
+                    }
+                }
+                if (SUCCEEDED(lastHr) && duplication) {
+                    DXGI_OUTDUPL_DESC dd{};
+                    duplication->GetDesc(&dd);
+                    logLine("[信息] DXGI 采集%s：原因=%s 尝试=%d 退避=%dms 格式=%d %ux%u",
+                            phase, reasonText, attempts, backoff,
+                            static_cast<int>(dd.ModeDesc.Format),
+                            dd.ModeDesc.Width, dd.ModeDesc.Height);
+                    return true;
+                }
+            }
+            if (!app.quit.load()) {
+                es::err::hresult("DuplicateOutput", lastHr,
+                    (std::string("连续 8 次建立失败，阶段=") + phase + " 原因=" + reasonText).c_str(),
+                    "确认桌面会话已连接；以管理员运行；全屏独占游戏改无边框；运行【6 一键诊断】。");
+                std::lock_guard<std::mutex> lk(app.errorMtx);
+                app.captureError = std::string("DXGI Desktop Duplication 连续 8 次建立失败（原因：")
+                                   + reasonText + "）";
+            }
+            return false;
+        };
+
+        if (!buildDuplication("启动", "首次建立")) {
+            app.captureDone = true;
+            return;
+        }
+
+        logLine("[信息] DXGI 采集已启动：中心裁剪 %ux%u，目标 %d fps（无采集边框）",
+                stagingW, stagingH, app.cfg.fps);
+        app.captureReady = true;
+
+        // Acquire 成功后必须 ReleaseFrame；用作用域守卫覆盖所有成功分支。
+        struct FrameGuard {
+            IDXGIOutputDuplication* dup;
+            ~FrameGuard() { if (dup) dup->ReleaseFrame(); }
+        };
+
+        auto throttleBase = std::chrono::steady_clock::now();
+        auto nextSend = throttleBase;
+        double nextOffset = 0.0;
+        bool throttleInit = false;
+        uint64_t prevArrivalUs = 0;
+        bool staticLogged = false;
+        // 只有连续 1 秒无真实画面变化才判定静止；避免零星变化导致日志反复刷屏。
+        uint64_t lastRealFrameUs = steadyUs();
+        constexpr uint64_t kStaticThresholdUs = 1000000ULL;
+
+        for (;;) {
+            if (app.quit.load()) break;
+
+            DXGI_OUTDUPL_FRAME_INFO fi{};
+            ComPtr<IDXGIResource> resource;
+            HRESULT hr2 = duplication->AcquireNextFrame(16, &fi, &resource);
+            if (hr2 == DXGI_ERROR_WAIT_TIMEOUT) {
+                // 桌面静止：AcquireNextFrame 内部等待 16ms，不忙等、不重复发旧帧。
+                // 连续 1 秒无真实画面变化才打印一次静止提示，避免零星变化刷屏。
+                if (!staticLogged && steadyUs() - lastRealFrameUs >= kStaticThresholdUs) {
+                    logLine("[信息] 桌面静止，等待画面变化");
+                    staticLogged = true;
+                }
+                continue;
+            }
+            if (FAILED(hr2)) {
+                const char* phase = "重建";
+                const char* reason = "采集异常";
+                if (hr2 == kDxgiSessionDisconnected) {
+                    // RDP 会话断开；不退出进程，退避后重建采集。
+                    es::err::hresult("AcquireNextFrame", hr2,
+                        "远程桌面会话断开（SESSION_DISCONNECTED）",
+                        "等待会话重新连接后自动重建；若不再使用请关闭控制面板窗口退出。");
+                    for (int i = 0; i < 10 && !app.quit.load(); ++i) ::Sleep(50);
+                    if (app.quit.load()) break;
+                    reason = "远程会话断开，重建采集";
+                } else if (hr2 == DXGI_ERROR_ACCESS_LOST) {
+                    es::err::hresult("AcquireNextFrame", hr2,
+                        "显示模式变化或会话切换，采集句柄失效（ACCESS_LOST）",
+                        "自动重建采集；若频繁发生，退出全屏独占游戏或改无边框窗口。");
+                    reason = "显示模式变化或会话切换，采集句柄失效";
+                } else if (hr2 == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE) {
+                    es::err::hresult("AcquireNextFrame", hr2,
+                        "采集暂不可用，可能被其他录屏/采集程序占用",
+                        "关闭其他录屏/会议软件后自动重试；运行【6 一键诊断】。");
+                    reason = "采集暂不可用，可能被其他录屏/采集程序占用";
+                } else {
+                    es::err::hresult("AcquireNextFrame", hr2,
+                        "未归类的 DXGI 采集异常",
+                        "更新显卡驱动并重连桌面会话；仍失败运行【6 一键诊断】。");
+                    reason = "AcquireNextFrame 异常";
+                }
+                if (!buildDuplication(phase, reason)) {
+                    app.captureDone = true;
+                    break;
+                }
+                continue;
+            }
+
+            FrameGuard guard{ duplication.Get() };
+            const uint64_t acquireUs = steadyUs();
+
+            // LastPresentTime==0：桌面没有新内容（常伴随光标更新），不产帧。
+            // 这里也要给静止提示，否则用户只看到 FPS 很低，不知道是源端静止。
+            if (fi.LastPresentTime.QuadPart == 0) {
+                if (!staticLogged && acquireUs - lastRealFrameUs >= kStaticThresholdUs) {
+                    logLine("[信息] 画面静止：DXGI 没有新帧，统计 FPS 低是正常现象；"
+                            "移动窗口/播放视频/游戏后自动恢复。");
+                    staticLogged = true;
+                }
+                continue;
+            }
+
+            lastRealFrameUs = acquireUs;
+            if (staticLogged) {
+                logLine("[信息] 画面恢复");
+                staticLogged = false;
+            }
+
+            // 采集间隔/抖动：相邻真正到达的新帧（含被节流帧）。
+            const uint64_t arrivalUs = acquireUs;
+            if (prevArrivalUs && arrivalUs > prevArrivalUs) {
+                uint64_t intervalUs = arrivalUs - prevArrivalUs;
+                addStat(app.captureStat, intervalUs);
+                if (app.cfg.fps > 0) {
+                    uint64_t targetUs = 1000000ULL / static_cast<uint64_t>(app.cfg.fps);
+                    uint64_t jitterUs = intervalUs > targetUs
+                        ? intervalUs - targetUs : targetUs - intervalUs;
+                    addStat(app.captureJitterStat, jitterUs);
+                }
+            }
+            prevArrivalUs = arrivalUs;
+
+            // 浮点累积节流：在拷贝前判断，被节流帧直接 ReleaseFrame。
+            bool throttled = false;
+            auto now = std::chrono::steady_clock::now();
+            if (app.cfg.fps > 0) {
+                double interval = 1.0 / static_cast<double>(app.cfg.fps);
+                if (!throttleInit) {
+                    throttleBase = now;
+                    nextOffset = 0.0;
+                    nextSend = now;
+                    throttleInit = true;
+                }
+                if (now < nextSend) {
+                    throttled = true;
+                } else {
+                    nextOffset += interval;
+                    nextSend = throttleBase
+                        + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(nextOffset));
+                    double lag = std::chrono::duration<double>(now - nextSend).count();
+                    if (lag > interval * 2.0) {
+                        throttleBase = now;
+                        nextOffset = interval;
+                        nextSend = now
+                            + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(interval));
+                    }
+                }
+            }
+            if (throttled) {
+                app.skipped.fetch_add(1);
+                continue;
+            }
+
+            ComPtr<ID3D11Texture2D> src;
+            if (FAILED(resource.As(&src)) || !src) {
+                app.dropped.fetch_add(1);
+                continue;
+            }
+            D3D11_TEXTURE2D_DESC srcDesc{};
+            src->GetDesc(&srcDesc);
+            // 可用区域居中；源小于 crop 时四周补黑边，输出仍为 crop×crop。
+            UINT cw = std::min<UINT>(stagingW, srcDesc.Width);
+            UINT ch = std::min<UINT>(stagingH, srcDesc.Height);
+            if (cw == 0 || ch == 0) {
+                app.dropped.fetch_add(1);
+                continue;
+            }
+            UINT sx = (srcDesc.Width - cw) / 2;
+            UINT sy = (srcDesc.Height - ch) / 2;
+            UINT dx = (stagingW - cw) / 2;
+            UINT dy = (stagingH - ch) / 2;
+            if (dx != 0 || dy != 0) {
+                // 源尺寸/黑边像素不变时只提示一次；显示器或分辨率变化后重新提示。
+                uint64_t borderSig = (static_cast<uint64_t>(srcDesc.Width) << 48)
+                    | (static_cast<uint64_t>(srcDesc.Height) << 32)
+                    | (static_cast<uint64_t>(dx) << 16) | dy;
+                if (app.cropBorderSig.load() != borderSig) {
+                    app.cropBorderSig.store(borderSig);
+                    es::err::log(
+                        "[提示] 源画面不足以覆盖裁剪区域：源画面=%ux%u 裁剪=%ux%u，"
+                        "已居中并补黑边：左右各 %u 像素，上下各 %u 像素。"
+                        "下一步：调小 [Sender] crop 可消除黑边。",
+                        srcDesc.Width, srcDesc.Height, stagingW, stagingH, dx, dy);
+                }
+            }
+            D3D11_BOX box{};
+            box.left = sx; box.top = sy; box.front = 0;
+            box.right = sx + cw; box.bottom = sy + ch; box.back = 1;
+            ctx->CopySubresourceRegion(staging.Get(), 0, dx, dy, 0, src.Get(), 0, &box);
+
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hrMap = ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(hrMap)) {
+                app.dropped.fetch_add(1);
+                es::err::logRate(app.mapFailRate,
+                    "[警告] GPU 读回失败：HRESULT=0x%08X（%s）；"
+                    "下一步=更新显卡驱动或降低裁剪尺寸；若每分钟多次出现，请记录日志反馈。",
+                    static_cast<unsigned>(hrMap), es::err::hrSymbol(hrMap));
+                continue;
+            }
+            App::Task task;
+            task.captureUs = acquireUs;
+            {
+                std::lock_guard<std::mutex> lk(app.recycleMtx);
+                if (!app.recycleBgra.empty()) task.bgra.swap(app.recycleBgra);
+            }
+            task.w = static_cast<int>(stagingW);
+            task.h = static_cast<int>(stagingH);
+            task.pitch = static_cast<int>(mapped.RowPitch);
+            task.bgra.resize(static_cast<size_t>(task.pitch) * task.h);
+            // staging 中未覆盖区域清零为黑边；JPEG 压缩忽略 alpha，无需逐像素写 255。
+            const size_t rowBytes = static_cast<size_t>(stagingW) * 4;
+            if (dx == 0 && dy == 0) {
+                // 无黑边：整块拷贝，避免逐行 memset + 逐像素 alpha 开销。
+                memcpy(task.bgra.data(), mapped.pData,
+                       static_cast<size_t>(task.pitch) * task.h);
+            } else {
+                for (UINT row = 0; row < static_cast<UINT>(task.h); ++row) {
+                    unsigned char* dst = task.bgra.data() + static_cast<size_t>(row) * task.pitch;
+                    bool inRows = (row >= dy && row < dy + ch);
+                    if (inRows) {
+                        memset(dst, 0, static_cast<size_t>(dx) * 4);
+                        memcpy(dst + dx * 4, static_cast<const unsigned char*>(mapped.pData)
+                                    + static_cast<size_t>(row) * mapped.RowPitch
+                                    + static_cast<size_t>(dx) * 4,
+                               static_cast<size_t>(cw) * 4);
+                        memset(dst + (dx + cw) * 4, 0, rowBytes - (static_cast<size_t>(dx + cw) * 4));
+                    } else {
+                        memset(dst, 0, rowBytes);
+                    }
+                }
+            }
+            ctx->Unmap(staging.Get(), 0);
+            addStat(app.readbackStat, steadyUs() - acquireUs);
+            task.seq = app.frameSeq.fetch_add(1);
+
+            // 黑帧/前台诊断：仅每 ≥500ms 采样一次 16x16 网格，不做全帧扫描。
+            uint64_t sampleUs = steadyUs();
+            if (sampleUs - app.lastBlackSampleUs >= 500000ULL) {
+                app.lastBlackSampleUs = sampleUs;
+                bool black = isBlackSample(
+                    task.bgra.data(), task.w, task.h, task.pitch);
+                if (black) {
+                    if (app.blackStartUs == 0) app.blackStartUs = sampleUs;
+                    app.lastFrameWasBlack = true;
+                    if (!app.blackLogged
+                        && sampleUs - app.blackStartUs >= 1000000ULL) {
+                        FgWindowInfo fg = getForegroundInfo();
+                        std::wstring titleW = fg.title.empty() ? L"（无标题）" : fg.title;
+                        int need = ::WideCharToMultiByte(CP_UTF8, 0, titleW.c_str(), -1,
+                                                          nullptr, 0, nullptr, nullptr);
+                        std::string title;
+                        if (need > 1) {
+                            title.resize(static_cast<size_t>(need - 1));
+                            ::WideCharToMultiByte(CP_UTF8, 0, titleW.c_str(), -1,
+                                                   &title[0], need, nullptr, nullptr);
+                        }
+                        logLine("[警告] 连续黑帧≥1秒：seq=%u 裁剪=%dx%d 源格式=%d"
+                                " 前台=%s PID=%lu 前台矩形=(%ld,%ld)-(%ld,%ld) 全屏=%d"
+                                "（全屏独占游戏请用 Win+Ctrl+Shift+C/Alt+Enter 检查，"
+                                "或降级为无边框窗口）",
+                                task.seq, task.w, task.h,
+                                static_cast<int>(srcDesc.Format),
+                                title.c_str(), static_cast<unsigned long>(fg.pid),
+                                static_cast<long>(fg.rect.left), static_cast<long>(fg.rect.top),
+                                static_cast<long>(fg.rect.right), static_cast<long>(fg.rect.bottom),
+                                fg.fullscreen ? 1 : 0);
+                        app.blackLogged = true;
+                    }
+                } else {
+                    if (app.lastFrameWasBlack && app.blackLogged) {
+                        logLine("[信息] 画面恢复（黑帧结束）");
+                    }
+                    app.blackStartUs = 0;
+                    app.lastFrameWasBlack = false;
+                    app.blackLogged = false;
+                }
+            }
+
+            task.enqueueUs = steadyUs();
+            const uint32_t seq = task.seq;
+            bool pushed = false;
+            {
+                std::lock_guard<std::mutex> lk(app.queueMtx);
+                if (!app.queue.empty()) {
+                    recycleBgra(app, std::move(app.queue.front().bgra));
+                    app.queue.pop();  // 只发最新帧
+                    app.dropped.fetch_add(1);
+                }
+                if (app.encodeRunning.load()) {
+                    app.queue.push(std::move(task));
+                    pushed = true;
+                } else {
+                    app.dropped.fetch_add(1);
+                }
+            }
+            if (pushed && g_latencyLog) {
+                std::fprintf(g_latencyLog, "S,%u,%llu\n", seq,
+                             static_cast<unsigned long long>(acquireUs));
+                std::fflush(g_latencyLog);
+            }
+            app.queueCv.notify_one();
+        }
+    } catch (const std::exception& e) {
+        {
+            std::lock_guard<std::mutex> lk(app.errorMtx);
+            app.captureError = e.what();
+        }
+        app.captureDone = true;
+    }
+    app.captureDone = true;
+}
+
+}  // anonymous namespace
+
+void setSenderConfigPath(const std::wstring& p) { g_engineConfigOverrideW = p; }
+
+int runSender(int argc, char* argv[]) {
+    (void)argc; (void)argv;
+    SetConsoleOutputCP(CP_UTF8);
+    App app;
+    g_app = &app;
+    SetConsoleCtrlHandler(ctrlHandler, TRUE);
+
+    {
+        char* latPath = nullptr;
+        size_t latLen = 0;
+        _dupenv_s(&latPath, &latLen, "ETHER_LATENCY_LOG");
+        if (latPath && *latPath) {
+            g_latencyLog = _fsopen(latPath, "a", _SH_DENYNO);
+            if (g_latencyLog) {
+                std::setvbuf(g_latencyLog, nullptr, _IOFBF, 1 << 20);
+            }
+        }
+        std::free(latPath);
+    }
+
+    WSADATA wsa{};
+    int wsaRc = WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (wsaRc != 0) {
+        es::err::win32("WSAStartup(初始化网络)", wsaRc,
+                       "确认 Winsock 正常，必要时重启电脑后重试。");
+        return 1;
+    }
+
+    try {
+        app.cfg = loadConfig();
+        const bool isUdp = app.cfg.isUdp();
+        std::printf("[信息] 协议=%s\n", isUdp ? "UDP(WiFi/路由器可用)" : "ETHER(需Npcap/网线直连)");
+        if (isUdp) {
+            // UDP 路径：不加载 Npcap、不需要管理员。只解析目标 IP 与可选绑定网卡 IPv4。
+            const std::string cfgName = es::err::wideToUtf8(g_configPathW);
+            if (app.cfg.targetIp.empty()) {
+                es::err::config(cfgName.c_str(), "Sender", "target_ip", "(空)",
+                                "合法 IPv4，例如 192.168.1.20",
+                                "回控制面板【1 配置向导】选【2 WiFi/路由器 UDP】重填对端 IP。");
+                throw FatalError("UDP 模式必须配置 target_ip");
+            }
+            IN_ADDR targetAddr{};
+            if (::inet_pton(AF_INET, app.cfg.targetIp.c_str(), &targetAddr) != 1) {
+                es::err::config(cfgName.c_str(), "Sender", "target_ip", app.cfg.targetIp.c_str(),
+                                "合法 IPv4，例如 192.168.1.20",
+                                "回控制面板【1 配置向导】重填对端 IP；不要填主机名或空值。");
+                throw FatalError("UDP 模式 target_ip 不是合法 IPv4");
+            }
+            app.bindIp = resolveAdapterIPv4(app.cfg.adapterGuid, cfgName);
+            if (!app.cfg.adapterGuid.empty() && app.bindIp.empty()) {
+                throw FatalError("UDP 绑定网卡失败：adapter_guid 未匹配到可用 IPv4 网卡");
+            }
+            if (!app.udp.open(app.bindIp, cfgName.c_str(), app.cfg.adapterGuid)) {
+                throw FatalError("UDP 套接字初始化失败");
+            }
+            logLine("[信息] UDP 目标=%s:%u 封装=%s 分片=%u 字节/片 上限=%d 片",
+                    app.cfg.targetIp.c_str(), static_cast<unsigned>(app.cfg.port),
+                    app.cfg.udpRaw ? "裸JPEG(>60000B回退分片)" : "LSTR分片",
+                    app.cfg.maxPayload, kMaxFragCount);
+            logLine("[信息] 裁剪=%d 帧率=%d 画质=%d；按 Ctrl+C 退出",
+                    app.cfg.crop, app.cfg.fps, app.cfg.quality);
+        } else {
+        app.dstMac = resolveTargetMac(app.cfg);
+
+        Npcap& np = Npcap::instance();
+        if (!np.ok()) {
+            es::err::log("[错误] 对象=Npcap 加载 原因=%s"
+                         "（常见：未安装 Npcap / wpcap.dll 不在 System32 / 无管理员权限）。"
+                         "下一步：安装 Npcap 后以管理员身份重启控制面板；运行【6 一键诊断】。",
+                         np.error() ? np.error() : "(未提供错误文本)");
+            throw FatalError("Npcap 加载失败");
+        }
+        app.np = &np;
+        char errbuf[256] = {};
+        Npcap::pcap_if* devs = nullptr;
+        if (np.findalldevs(&devs, errbuf) != 0 || !devs) {
+            es::err::pcap("Npcap 枚举适配器", errbuf,
+                          "以管理员运行；在服务中确认 Npcap Packet Driver 已启动；运行【6 一键诊断】。");
+            throw FatalError("枚举 Npcap 适配器失败");
+        }
+        std::string guid = normalizeGuid(app.cfg.adapterGuid);
+        std::string adapterName;
+        std::string firstNonLoop;
+        std::string best25g;
+        logLine("[信息] Npcap 网卡列表：");
+        for (auto* d = devs; d; d = d->next) {
+            if (!d->name) continue;
+            const char* desc = d->description ? d->description : "";
+            bool loopback = (d->flags & 0x1) != 0;
+            logLine("  %s  loopback=%d  desc=%s", d->name, loopback ? 1 : 0, desc);
+            if (!guid.empty() && normalizeGuid(d->name).find(guid) != std::string::npos) {
+                adapterName = d->name;
+            }
+            if (!loopback) {
+                if (firstNonLoop.empty()) firstNonLoop = d->name;
+                std::string dl = lower(desc);
+                if (best25g.empty() && (dl.find("2.5") != std::string::npos ||
+                                        dl.find("2,5") != std::string::npos)) {
+                    best25g = d->name;
+                }
+            }
+        }
+        // 未配置 GUID 时自动选卡：按实际链路速率选最快且 Up 的网卡（不按描述）。
+        // 必须在 freealldevs 之前调用，否则 devs 已释放（use-after-free）。
+        // 先算 firstNonLoop/best25g 作为速率查询失败时的描述回退。
+        std::string bySpeed;
+        if (guid.empty()) bySpeed = fastestByLinkSpeed(devs);
+        np.freealldevs(devs);
+        if (guid.empty()) {
+            if (!bySpeed.empty()) {
+                adapterName = bySpeed;
+                logLine("[信息] 按链路速率自动选择网卡：%s", adapterName.c_str());
+            } else {
+                adapterName = !best25g.empty() ? best25g : firstNonLoop;
+                logLine("[警告] 无法查询链路速率，按描述回退选择网卡：%s", adapterName.c_str());
+            }
+        }
+        // 显式配置的 GUID 找不到时绝不静默换卡：否则会用另一张网卡发包并产生误导性的 Win32 20。
+        if (!guid.empty() && adapterName.empty()) {
+            es::err::log("[错误] 对象=adapter_guid 当前值=%s 原因=配置的网卡不在 Npcap 网卡列表中（上方已打印可用列表）。"
+                         "下一步：回控制面板选【1 配置向导】重选网卡；或把 config.ini [Sender] adapter_guid 改为上方列表中的 name；"
+                         "也可删掉该键让程序自动选择 2.5G 网卡。",
+                         app.cfg.adapterGuid.c_str());
+            WSACleanup();
+            return 1;
+        }
+        if (adapterName.empty()) {
+            throw FatalError("未找到可用 Npcap 网卡。下一步：回控制面板选 1 配置向导重选网卡；"
+                             "若列表为空，检查网线是否插好、网卡驱动是否正常、是否以管理员权限运行。"
+                             "技术说明：AdapterGuid 是 config.ini 里标识网卡的编号。");
+        }
+        logLine("[信息] 使用网卡：%s", adapterName.c_str());
+        app.srcMac = resolveLocalMac(adapterName);
+        app.pcapHandle = np.open(adapterName.c_str(), 0,
+                                 Npcap::kPromiscuous | Npcap::kNoCaptureLocal
+                                 | Npcap::kMaxResponsiveness,
+                                 1000, nullptr, errbuf);
+        if (!app.pcapHandle) {
+            es::err::pcap("Npcap 打开适配器", errbuf,
+                          "确认以管理员运行；若网卡被其他抓包程序独占请关闭它们；运行【6 一键诊断】。");
+            throw FatalError("打开 Npcap 适配器失败");
+        }
+
+        logLine("[信息] 源 MAC=%s 目标 MAC=%s 适配器=%s",
+                macToString(app.srcMac).c_str(), macToString(app.dstMac).c_str(),
+                adapterName.c_str());
+        logLine("[信息] 裁剪=%d 帧率=%d 画质=%d 分片=%u 字节/片 上限=%d 片",
+                app.cfg.crop, app.cfg.fps, app.cfg.quality,
+                app.cfg.maxPayload, kMaxFragCount);
+        logLine("[信息] 按 Ctrl+C 退出");
+        } // else (ETHER 路径)
+    } catch (const std::exception& e) {
+        logLine("[错误] %s。下一步：回控制面板选【5 自检】查看网卡/配置；"
+                "配置有问题请选【1 配置向导】重配。", e.what());
+        if (app.pcapHandle && app.np) app.np->close(app.pcapHandle);
+        app.udp.close();
+        WSACleanup();
+        return 1;
+    }
+    app.encodeRunning = true;
+    app.encodeThread = std::thread([]() {
+        try {
+            JpegCompressor jpeg;
+            encodeLoop(*g_app, jpeg);
+        } catch (const std::exception& e) {
+            logLine("[错误] 编码线程异常：%s", e.what());
+        }
+    });
+    app.captureThread = std::thread(captureMain, std::ref(app));
+
+    while (!app.captureReady.load() && !app.captureDone.load() && !app.quit.load()) {
+        Sleep(20);
+    }
+
+    auto lastTime = std::chrono::steady_clock::now();
+    uint64_t lastFrames = 0;
+    uint64_t prevReadbackUs = 0, prevReadbackCnt = 0;
+    uint64_t prevQueueUs = 0, prevQueueCnt = 0;
+    uint64_t prevEncodeUs = 0, prevEncodeCnt = 0;
+    uint64_t prevSendUs = 0, prevSendCnt = 0;
+    uint64_t prevCapUs = 0, prevCapCnt = 0;
+    uint64_t prevJitUs = 0, prevJitCnt = 0;
+    bool lowFpsHintLogged = false;
+    auto stageAvgUs = [](uint64_t us, uint64_t cnt, uint64_t pUs, uint64_t pCnt) -> uint64_t {
+        uint64_t dUs = us >= pUs ? us - pUs : 0;
+        uint64_t dCnt = cnt >= pCnt ? cnt - pCnt : 0;
+        return dCnt ? dUs / dCnt : 0;
+    };
+    while (!app.quit.load() && !app.captureDone.load()) {
+        Sleep(100);
+        auto now = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double, std::milli>(now - lastTime).count();
+        if (elapsed >= kStatsIntervalMs) {
+            uint64_t frames = app.sentFrames.load();
+            uint64_t framesDelta = frames - lastFrames;
+            double fps = framesDelta * 1000.0 / elapsed;
+
+            uint64_t rbUs = app.readbackStat.us.load(), rbCnt = app.readbackStat.cnt.load();
+            uint64_t quUs = app.queueStat.us.load(), quCnt = app.queueStat.cnt.load();
+            uint64_t enUs = app.encodeStat.us.load(), enCnt = app.encodeStat.cnt.load();
+            uint64_t seUs = app.sendStat.us.load(), seCnt = app.sendStat.cnt.load();
+            uint64_t capUs = app.captureStat.us.load(), capCnt = app.captureStat.cnt.load();
+            uint64_t jitUs = app.captureJitterStat.us.load(), jitCnt = app.captureJitterStat.cnt.load();
+            uint64_t rbAvg = stageAvgUs(rbUs, rbCnt, prevReadbackUs, prevReadbackCnt);
+            uint64_t quAvg = stageAvgUs(quUs, quCnt, prevQueueUs, prevQueueCnt);
+            uint64_t enAvg = stageAvgUs(enUs, enCnt, prevEncodeUs, prevEncodeCnt);
+            uint64_t seAvg = stageAvgUs(seUs, seCnt, prevSendUs, prevSendCnt);
+            uint64_t capAvg = stageAvgUs(capUs, capCnt, prevCapUs, prevCapCnt);
+            uint64_t jitAvg = stageAvgUs(jitUs, jitCnt, prevJitUs, prevJitCnt);
+            logLine("[统计] FPS=%.1f 读回=%lluus 排队=%lluus 编码=%lluus 发送=%lluus 采集间隔=%lluus 抖动=%lluus 已发字节=%llu 跳过=%llu 丢帧=%llu",
+                    fps,
+                    static_cast<unsigned long long>(rbAvg),
+                    static_cast<unsigned long long>(quAvg),
+                    static_cast<unsigned long long>(enAvg),
+                    static_cast<unsigned long long>(seAvg),
+                    static_cast<unsigned long long>(capAvg),
+                    static_cast<unsigned long long>(jitAvg),
+                    static_cast<unsigned long long>(app.wireBytes.load()),
+                    static_cast<unsigned long long>(app.skipped.load()),
+                    static_cast<unsigned long long>(app.dropped.load()));
+            if (!lowFpsHintLogged && app.cfg.fps > 0 &&
+                fps < app.cfg.fps * 0.75 && capAvg >= 10000) {
+                logLine("[提示] 采集 FPS 低：源端没有持续产生新帧（采集间隔=%lluus），"
+                        "不是编码/发送慢。桌面静止或源帧率低时属正常；"
+                        "移动窗口、播放视频或进入游戏后会自动提高。",
+                        static_cast<unsigned long long>(capAvg));
+                lowFpsHintLogged = true;
+            }
+            lastTime = now;
+            lastFrames = frames;
+            prevReadbackUs = rbUs; prevReadbackCnt = rbCnt;
+            prevQueueUs = quUs; prevQueueCnt = quCnt;
+            prevEncodeUs = enUs; prevEncodeCnt = enCnt;
+            prevSendUs = seUs; prevSendCnt = seCnt;
+            prevCapUs = capUs; prevCapCnt = capCnt;
+            prevJitUs = jitUs; prevJitCnt = jitCnt;
+        }
+    }
+
+    if (app.captureDone.load()) {
+        std::string err;
+        {
+            std::lock_guard<std::mutex> lk(app.errorMtx);
+            err = app.captureError;
+        }
+        if (!err.empty()) logLine("[错误] 采集线程退出：%s", err.c_str());
+    }
+
+    // 先停编码线程，再停采集线程；running 标志先置 false，再通知/等待。
+    app.encodeRunning = false;
+    app.queueCv.notify_all();
+    if (app.encodeThread.joinable()) app.encodeThread.join();
+
+    // DXGI 采集线程每轮 Acquire 超时 16ms 并检查 quit，无需消息泵。
+    if (app.captureThread.joinable()) app.captureThread.join();
+
+    if (app.pcapHandle && app.np) app.np->close(app.pcapHandle);
+    app.udp.close();
+    WSACleanup();
+    logLine("[信息] 已退出");
+    return 0;
+}
