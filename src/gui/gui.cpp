@@ -424,7 +424,7 @@ void ConfigData::readFrom(const IniStore& ini) {
     crop = std::atoi(ini.get("Sender", "crop", "640").c_str());
     fps = std::atoi(ini.get("Sender", "fps", "240").c_str());
     quality = std::atoi(ini.get("Sender", "quality", "100").c_str());
-    maxPayload = std::atoi(ini.get("Sender", "max_payload", "1400").c_str());
+    maxPayload = std::atoi(ini.get("Sender", "max_payload", std::to_string(ether_stream::kDefaultMaxPayload)).c_str());
     udpRaw = std::atoi(ini.get("Sender", "udp_raw", "0").c_str());
     udpDxjp = ini.get("Sender", "udp_dxjp") == "1";
     udpRawChunked = ini.get("Sender", "udp_raw_chunked") == "1";

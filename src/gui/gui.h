@@ -12,6 +12,7 @@
 #include <dwrite.h>
 #include <commctrl.h>
 
+#include "../common/protocol.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdint>
@@ -81,7 +82,7 @@ struct ConfigData {
     int crop = 640;
     int fps = 240;
     int quality = 100;
-    int maxPayload = 1400;
+    int maxPayload = static_cast<int>(ether_stream::kDefaultMaxPayload);
     int udpRaw = 0;
     bool udpDxjp = false;
     bool udpRawChunked = false;

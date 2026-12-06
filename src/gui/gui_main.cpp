@@ -1,6 +1,7 @@
 // gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
 #include "gui.h"
 #include "../common/protocol.h"
+#include "update_check.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -16,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <string_view>
+#include <future>
 
 using Microsoft::WRL::ComPtr;
 
@@ -95,7 +97,8 @@ enum {
     CMD_WIZ_NEXT, CMD_WIZ_BACK, CMD_WIZ_SAVE, CMD_WIZ_CANCEL,
     CMD_CLOSE_ERROR, CMD_COPY_ERROR, CMD_CLOSE_INFO,
     CMD_TUTORIAL = 200, CMD_TUTORIAL_CLOSE, CMD_TUTORIAL_TOPIC,
-    CMD_NPCAP_DOWNLOAD = 220, CMD_NPCAP_BACKUP,
+    CMD_NPCAP_DOWNLOAD = 220, CMD_NPCAP_BACKUP, CMD_CHECK_UPDATE, CMD_UPDATE_OPEN,
+    CMD_YUNMENG_METHOD = 230,
     CMD_DIAG_ITEM_BASE = 300, CMD_ROLE_SENDER = 400, CMD_ROLE_RECEIVER,
     CMD_PROTO_ETHER, CMD_PROTO_UDP,
     // 网卡行用 CMD_WIZ_ADAPTER+i；旧值 119 与 CMD_CLOSE_ERROR/COPY/CLOSE_INFO
@@ -186,7 +189,13 @@ struct App {
     AppError lastError;
     bool errorModal = false;       // 应用内暗色错误弹窗；不阻塞引擎
     bool infoModal = false;        // 应用内暗色说明弹窗（关于）
+    std::future<UpdateResult> updateFuture;
+    enum class UpdateState { Idle, Checking, UpToDate, Available, NetworkError };
+    UpdateState updateState = UpdateState::Idle;
+    UpdateResult updateResult;
+    ULONGLONG updateStarted = 0;
     int tutorialTopic = -1;
+    int yunmengMethod = 0;
     std::wstring infoTitle;
     std::wstring infoBody;
     std::wstring notice;           // 状态栏临时反馈（保存/复制）
@@ -518,10 +527,14 @@ static void drawTopBar(App& a) {
     std::wstring badge = pending ? L"配置中" : (a.cfg.isSender() ? L"发送端" : L"接收端");
     D2D1_COLOR_F badgeBg = pending ? C_SURFACE2 : (a.cfg.isSender() ? C_INFO : C_SUCCESS);
     D2D1_COLOR_F badgeFg = pending ? C_TEXT : C_ONACC;
-    D2D_RECT_F br = scaled(a, 1080, 10, 84, 28);
+    D2D_RECT_F br = scaled(a, 986, 10, 84, 28);
     box(rt, a.brush.Get(), br, badgeBg, 6);
     drawText(rt, a.fSmall.Get(), a.brush.Get(), badge, br, badgeFg, DWRITE_TEXT_ALIGNMENT_CENTER);
-    button(a, scaled(a, 1176, 8, 84, 32), L"教程", CMD_TUTORIAL, C_SURFACE2);
+    const bool warm = (a.tickCount / 27) % 2 == 0;
+    const auto tutorial = scaled(a, 1082, 3, 178, 42);
+    button(a, tutorial, L"⚠  使用教程", CMD_TUTORIAL,
+           D2D1::ColorF(warm ? 0x804300 : 0x852F3D), true, false, a.fHead.Get());
+    outline(rt, a.brush.Get(), tutorial, D2D1::ColorF(warm ? 0xFFD16A : 0xFFA1A6), 2);
 }
 
 static void drawTabs(App& a) {
@@ -650,7 +663,7 @@ static void drawRunPage(App& a) {
     swprintf_s(tt, L"%llu:%02llu:%02llu", sec / 3600, (sec / 60) % 60, sec % 60);
     lineText(a, a.fBody.Get(), tt, 480, 354, C_TEXT);
     lineText(a, a.fSmall.Get(), a.phoneMode == PhoneMode::Standard
-                 ? L"推荐 UDP：2.5G 巨型帧用 8000，普通网络用 1200 字节。"
+                 ? L"普通网络预设 800 字节，支持巨型帧的 2.5G 链路可用 8000。"
                  : L"手机 APP 选同名输入源，先启动模型推理。",
              38, 382, C_PRIMARY_TEXT);
     if (a.engine.lowFps()) {
@@ -690,7 +703,7 @@ static void drawRunPage(App& a) {
                      pv.left / a.sx + 18, pv.bottom / a.sy - 22, C_TEXT2);
         }
     } else {
-        button(a, scaled(a, 662, 226, 164, 34), L"电脑 / 常规", CMD_PHONE_STANDARD,
+        button(a, scaled(a, 662, 226, 164, 34), L"常规", CMD_PHONE_STANDARD,
                a.phoneMode == PhoneMode::Standard ? C_PRIMARY : C_SURFACE2, !run);
         button(a, scaled(a, 834, 226, 196, 34), L"专用 UDP（DXJP）", CMD_PHONE_DXJP,
                a.phoneMode == PhoneMode::Dxjp ? C_PRIMARY : C_SURFACE2, !run);
@@ -829,6 +842,10 @@ static void drawDiagPage(App& a) {
                  detail.left / a.sx + 20, detail.top / a.sy + 180, C_TEXT);
         lineText(a, a.fSmall.Get(), L"详情：" + (d.detail.empty() ? L"无" : d.detail),
                  detail.left / a.sx + 20, detail.top / a.sy + 270, C_TEXT2);
+        if (d.name == L"Npcap 驱动与服务") {
+            button(a, scaled(a, 596, 500, 180, 46), L"点击下载Npcap", CMD_NPCAP_DOWNLOAD, C_PRIMARY);
+            button(a, scaled(a, 792, 500, 180, 46), L"备用下载Npcap", CMD_NPCAP_BACKUP, C_SURFACE2);
+        }
         button(a, scaled(a, 596, 680, 200, 40), L"复制错误信息", CMD_COPY_DIAG, C_SURFACE2);
     }
 }
@@ -871,6 +888,11 @@ static void drawSettingsPage(App& a) {
     button(a, scaled(a, 676, 400, 180, 40), L"打开配置目录", CMD_OPEN_CFGDIR, C_SURFACE2);
     button(a, scaled(a, 872, 400, 180, 40), L"打开日志目录", CMD_OPEN_LOGDIR, C_SURFACE2);
     button(a, scaled(a, 676, 456, 180, 40), L"关于", CMD_ABOUT, C_SURFACE2);
+    button(a, scaled(a, 872, 456, 180, 40),
+           a.updateState == App::UpdateState::Checking ? L"检查中…" : L"检查更新",
+           CMD_CHECK_UPDATE,
+           a.updateState == App::UpdateState::Checking && GetTickCount64() - a.updateStarted < 3000
+               ? C_PRIMARY : C_SURFACE2, a.updateState != App::UpdateState::Checking);
     lineText(a, a.fSmall.Get(), L"配置文件：" + guiConfigPath(), 676, 520, C_TEXT2);
     lineText(a, a.fSmall.Get(), L"只保存点击“保存配置”后的改动；注释可能丢失，键名保留。",
              676, 548, C_TEXT2);
@@ -1051,7 +1073,12 @@ static void drawInfoModal(App& a) {
                                  m.right - 24 * a.sx, m.bottom - 92 * a.sy);
     drawText(rt, a.fBody.Get(), a.brush.Get(), a.infoBody, text, C_TEXT2,
              DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    button(a, scaled(a, 756, 538, 180, 48), L"知道了", CMD_CLOSE_INFO, C_PRIMARY);
+    if (a.updateState == App::UpdateState::Available) {
+        button(a, scaled(a, 552, 538, 180, 48), L"稍后", CMD_CLOSE_INFO, C_SURFACE2);
+        button(a, scaled(a, 756, 538, 180, 48), L"去更新", CMD_UPDATE_OPEN, C_PRIMARY);
+    } else {
+        button(a, scaled(a, 756, 538, 180, 48), L"知道了", CMD_CLOSE_INFO, C_PRIMARY);
+    }
 }
 
 struct TutorialTopic {
@@ -1060,13 +1087,33 @@ struct TutorialTopic {
 };
 
 static constexpr TutorialTopic kTutorial[] = {
-    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「电脑 / 常规」。发给手机时，选择手机 APP 支持的模式。\n\n先用普通 UDP 和 1200 字节分片；确认画面正常后，再按需要调整。"},
-    {L"电脑 / 常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
+    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n先用普通 UDP 和 800 字节分片；确认画面正常后，再按需要调整。"},
+    {L"常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
     {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n可先试 416、画质 95、30 帧；确认流畅后再提高帧率。两种手机模式都支持时可优先选此模式。"},
     {L"OBS UDP", L"适合接收端明确支持 OBS UDP 的情况。先在手机 APP 中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\n先试 416、画质 95、30 帧；卡顿时先降低帧率或画质。接收端不支持此协议时无法显示。"},
     {L"ETHER 直连", L"ETHER 适合两台电脑用网线直接连接。两边都要安装 Npcap，并以管理员身份运行程序。\n\n设置里选择各自接网线的网卡；发送端填写接收电脑网卡的 MAC 地址。先启动接收端，再启动发送端。\n\n普通路由器不会转发这种数据。拿不准时，建议先用普通 UDP。"},
-    {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 1200。"},
+    {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 800。"},
     {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿可降低帧率、画质或尺寸；测帧率时请播放动态画面。"},
+    {L"接收报错或频繁断联", L"补救的多种不同措施：\n1、进入本程序的【设置】页面，修改分片大小，降低分片数值，例如800。\n2、把UDP原始模式，改为1或者0。\n3、降低质量，比如从100降低到90。"},
+    {L"原神AI 接收画面", nullptr},
+};
+
+static constexpr TutorialTopic kYunmengMethods[] = {
+    {L"OBS UDP 直发",
+     L"1、确认两台电脑的网络互通。在副机打开命令提示符，输入 ipconfig，查看正在使用的网卡的 IPv4 地址。分别记下发送电脑和副机的实际地址。\n\n"
+     L"2、发送电脑打开 LanStream，选择发送端。在「运行 → 发射模式」选「OBS UDP」。手机 IPv4 一栏填副机的 IPv4 地址，端口填 12345，尺寸填 480，画质填 100，帧率填 240，点「开始」。\n\n"
+     L"3、副机打开原神AI。在「设备配置 → 图像输入源」选「OBS 网络输入」，协议类型选 UDP，远程 IP 填发送电脑的 IPv4 地址，监听端口填 12345，点「启动线程」，确认显示「运行中」。\n\n"
+     L"这条链路副机只需运行原神AI。OBS UDP 自动处理分包。"},
+    {L"常规 UDP 转发",
+     L"1、两台电脑打开同一版本的 LanStream。发送电脑在「设置」填角色 sender、协议 udp、目标 IPv4 为副机的 IPv4 地址、端口 12346、裁剪 480、帧率 240、质量 100、分片 800、UDP 原始模式 0。保存，在运行页选「常规」。\n\n"
+     L"2、副机在「设置」填角色 receiver、协议 udp、监听端口 12346、裁剪 480、UDP 转发 IP 127.0.0.1、转发端口 12345，保存。点「打开配置目录」，关闭 LanStream，用记事本打开配置文件，在 [Receiver] 段加入或修改 udp_forward_format=obs，保存后重开。\n\n"
+     L"3、先在副机 LanStream 点「开始」，再在发送电脑点「开始」。副机原神AI 选「OBS 网络输入 → UDP」，远程 IP 填发送电脑的 IPv4 地址，监听端口填 12345，点「启动线程」。\n\n"
+     L"12346 用于两台 LanStream 之间传输，12345 用于副机上的原神AI。"},
+    {L"ETHER 转发",
+     L"1、两台电脑接好直连网线，安装 Npcap，管理员方式打开 LanStream。用设置页的向导分别选发送端、接收端和 ETHER，选实际插直连网线的网卡。副机在命令提示符输入 ipconfig /all，找到该网卡的「物理地址」。\n\n"
+     L"2、发送电脑在「设置」填目标 MAC（格式 XX:XX:XX:XX:XX:XX），裁剪 480、帧率 240、质量 100、分片 800、UDP 原始模式 0。保存，在运行页选「常规」。\n\n"
+     L"3、副机在「设置」填裁剪 480、UDP 转发 IP 127.0.0.1、转发端口 12345，保存。点「打开配置目录」，关闭 LanStream，用记事本在配置文件的 [Receiver] 段加入或修改 udp_forward_format=obs，保存后重开。\n\n"
+     L"4、依次启动副机 LanStream、发送电脑 LanStream。副机原神AI 选「OBS 网络输入 → UDP」，远程 IP 填发送电脑的 IPv4 地址，监听端口填 12345，点「启动线程」。"},
 };
 
 static void drawTutorial(App& a) {
@@ -1074,16 +1121,25 @@ static void drawTutorial(App& a) {
         D2D1::RectF(0, 0, static_cast<float>(a.w), static_cast<float>(a.h)),
         D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), 0);
     a.regions.clear();
-    card(a, scaled(a, 180, 100, 920, 600), L"教程");
+    card(a, scaled(a, 180, 100, 920, 600), L"使用教程");
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTutorial)); ++i) {
         const bool selected = i == a.tutorialTopic;
-        button(a, scaled(a, 208, 164 + 62 * i, 200, 48), kTutorial[i].title,
+        button(a, scaled(a, 208, 164 + 54 * i, 200, 44), kTutorial[i].title,
                CMD_TUTORIAL_TOPIC + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
     }
     const auto& topic = kTutorial[a.tutorialTopic];
     lineText(a, a.fTitle.Get(), topic.title, 440, 164, C_TEXT);
-    drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(), topic.body,
-             scaled(a, 440, 208, 628, 378), C_TEXT,
+    const bool isYunmeng = topic.body == nullptr;
+    if (isYunmeng) {
+        for (int i = 0; i < static_cast<int>(ARRAYSIZE(kYunmengMethods)); ++i) {
+            const bool selected = i == a.yunmengMethod;
+            button(a, scaled(a, 440 + i * 182, 210, 170, 36), kYunmengMethods[i].title,
+                   CMD_YUNMENG_METHOD + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
+        }
+    }
+    drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(),
+             isYunmeng ? kYunmengMethods[a.yunmengMethod].body : topic.body,
+             isYunmeng ? scaled(a, 440, 254, 628, 362) : scaled(a, 440, 208, 628, 378), C_TEXT,
              DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     if (a.tutorialTopic == 1 || a.tutorialTopic == 4) {
         button(a, scaled(a, 532, 530, 160, 46), L"点击下载Npcap", CMD_NPCAP_DOWNLOAD, C_PRIMARY);
@@ -1471,9 +1527,33 @@ static void handleCommand(App& a, int id) {
     case CMD_TAB_DIAG: a.tab = 1; refreshDiagnostics(a.diags, a.cfg, a.ini); break;
     case CMD_TAB_SET: a.tab = 2; syncTextFromConfig(a); break;
     case CMD_CLOSE_ERROR: a.errorModal = false; a.lastError.clear(); break;
-    case CMD_CLOSE_INFO: a.infoModal = false; a.infoTitle.clear(); a.infoBody.clear(); break;
+    case CMD_CLOSE_INFO:
+        a.infoModal = false; a.infoTitle.clear(); a.infoBody.clear();
+        if (a.updateState != App::UpdateState::Checking) a.updateState = App::UpdateState::Idle;
+        break;
+    case CMD_CHECK_UPDATE:
+        if (a.updateState != App::UpdateState::Checking) {
+            a.updateState = App::UpdateState::Checking;
+            a.updateStarted = GetTickCount64();
+            a.updateFuture = std::async(std::launch::async, checkUpdates);
+        }
+        break;
+    case CMD_UPDATE_OPEN: {
+        std::wstring url = a.updateResult.gitee
+            ? L"https://gitee.com/yezijinn/lanstream/releases/tag/" + std::to_wstring(a.updateResult.latest)
+            : L"https://github.com/yezijinn/lanstream/releases";
+        auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(a.hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32) showError(a, {L"无法打开更新页面", L"Windows 无法启动默认浏览器。", L"请检查默认浏览器设置后重试。", L"错误码=" + std::to_wstring(result), L"UPDATE_OPEN_FAILED"});
+        else { a.infoModal = false; a.updateState = App::UpdateState::Idle; }
+        break;
+    }
     case CMD_TUTORIAL: a.tutorialTopic = 0; break;
     case CMD_TUTORIAL_CLOSE: a.tutorialTopic = -1; break;
+    case CMD_YUNMENG_METHOD:
+    case CMD_YUNMENG_METHOD + 1:
+    case CMD_YUNMENG_METHOD + 2:
+        a.yunmengMethod = id - CMD_YUNMENG_METHOD;
+        break;
     case CMD_COPY_ERROR: {
         AppError e;
         if (!copyToClipboard(a.lastError.text(), &e)) guiLog(L"复制错误详情失败 " + e.text());
@@ -1760,11 +1840,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         ++a.tickCount;
+        if (a.updateState == App::UpdateState::Checking && a.updateFuture.valid() &&
+            a.updateFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try { a.updateResult = a.updateFuture.get(); }
+            catch (...) { a.updateResult = {}; }
+            const int local = buildDate();
+            const std::wstring current = L"你目前的版本：" + std::to_wstring(local) + L"\n";
+            if (!a.updateResult.latest) {
+                a.updateState = App::UpdateState::NetworkError;
+                showInfo(a, L"提示", current + L"在线最新版本：访问 gitee.com / github.com 失败");
+            } else if (a.updateResult.latest > local) {
+                a.updateState = App::UpdateState::Available;
+                showInfo(a, L"发现新版本", current + L"在线最新版本：" + std::to_wstring(a.updateResult.latest));
+            } else {
+                a.updateState = App::UpdateState::UpToDate;
+                showInfo(a, L"提示", current + L"在线最新版本：" + std::to_wstring(a.updateResult.latest) + L"\n已是最新版本 无需更新");
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         bool hadHzBox = a.hzboxProcess != nullptr;
         updateHzBox(a);
         if (hadHzBox && !a.hzboxProcess) InvalidateRect(hwnd, nullptr, FALSE);
         bool redraw = !a.notice.empty() && ::GetTickCount64() >= a.noticeUntil;
+        redraw |= a.updateState == App::UpdateState::Checking && a.tickCount % 9 == 0;
         if (redraw) a.notice.clear();
+        redraw |= a.tickCount % 27 == 0 && a.tutorialTopic < 0 &&
+                  !a.wizardActive && !a.errorModal && !a.infoModal;
         if (a.engine.running()) {
             if (a.tickCount % 6 == 0) {
                 a.engine.refreshLog();

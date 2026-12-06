@@ -17,10 +17,10 @@ namespace ether_stream {
 constexpr uint16_t kEtherType = 0x88B5;
 
 // 自定义帧头之后 payload 的最大字节数。
-// 默认 1400：以太网头 14B + 帧头 20B + 1400B = 1434B < 1500B，
+// 默认 800 字节，适用于标准 MTU。
 // 即使对端网卡保持标准 MTU 也不会被丢弃。
 // 两台 2.5G 网卡都开启 9KB 巨型帧时可提高到 8000 以上以减少分片数。
-constexpr uint32_t kDefaultMaxPayload = 1400;
+constexpr uint32_t kDefaultMaxPayload = 800;
 
 // ---------------------------------------------------------------------------
 // 1b. 传输协议（配置值，缺省 ETHER 保证旧 config 行为不变）
@@ -113,7 +113,7 @@ inline unsigned char* shm_slot(unsigned char* base, int index) {
 //   crop           = 640            ; 中心裁剪边长，禁止全屏
 //   fps            = 240
 //   quality        = 100
-//   max_payload    = 1400           ; UDP 建议 1200（见 kDefaultPort 注释）
+//   max_payload    = 800
 //
 // [Receiver]
 //   protocol       = ether          ; auto|ether|udp，缺省 ether；旧配置无此项仍按 ETHER

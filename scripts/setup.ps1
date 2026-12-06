@@ -211,7 +211,7 @@ if ($conn -eq '1') {
   $speedText = if ($n.LinkSpeed) { [string]$n.LinkSpeed } else { '未知' }
   $fast = $gbps -ge 2.5
   $jumboOk = $fast -and ($mtu -ge 8034)
-  $payload = if ($jumboOk) { 8000 } else { 1400 }
+  $payload = 800
   $protocol = 'ether'
   if ($role -eq '1') {
     $peerMac, $peerIp = Ask-PeerMac '192.168.1.20'
@@ -220,16 +220,16 @@ if ($conn -eq '1') {
     $peerMac = ''
   }
   Write-Host ''
-  Write-Host '网卡分片大小（1400=普通以太网通用；8000=需 2.5G 且 MTU>=8034 的巨型帧）'
+  Write-Host '网卡分片大小（默认 800；8000 需 2.5G 且 MTU>=8034）'
   if ($jumboOk) {
-    $hint = '检测到巨型帧条件满足。回车=8000（推荐）；也可输入 1400。'
+    $hint = '检测到巨型帧条件满足。回车=800；也可输入 1400 或 8000。'
   } else {
-    $hint = '当前不满足巨型帧条件。回车=1400（安全）；输入 8000 会自动降回 1400。'
+    $hint = '当前不满足巨型帧条件。回车=800；输入 8000 会自动降回 800。'
   }
   $payloadChoice = Read-Line $hint
   if (-not $payloadChoice) { $payloadChoice = [string]$payload }
-  if ($payloadChoice -ne '1400' -and $payloadChoice -ne '8000') {
-    Write-Host ('[输入无效] 只能填 1400 或 8000；改用安全默认 ' + $payload)
+  if ($payloadChoice -notin '800', '1400', '8000') {
+    Write-Host ('[输入无效] 只能填 800、1400 或 8000；改用默认值 ' + $payload)
   } else {
     $payload = [int]$payloadChoice
   }
@@ -242,14 +242,14 @@ if ($conn -eq '1') {
     }
     if ($mtu -eq 0) { Write-Host '  · 读不到 MTU，无法确认巨型帧是否生效' }
     Write-Host '  · 后果：发送时 pcap_sendpacket 失败，画面卡顿'
-    Write-Host '[自动纠正] 已把分片改回 1400（通用安全值）。'
+    Write-Host '[自动纠正] 已把分片改回预设值 800。'
     Write-Host '如要用 8000：2.5G 直连两端，网卡属性里把 Jumbo Packet 设为 9014，再重新运行本向导。'
-    $payload = 1400
+    $payload = 800
   }
 } else {
-  # WiFi / 路由器 UDP：只问对端 IP，端口固定 4456，分片 1200，不需网卡/MAC/Npcap。
+  # WiFi / 路由器 UDP：只问对端 IP，端口固定 4456，分片 800，不需网卡/MAC/Npcap。
   $protocol = 'udp'
-  $payload = 1200
+  $payload = 800
   $peerIp = Ask-UdpPeerIp '192.168.1.10'
   $peerMac = ''
   $port = 4456
@@ -269,7 +269,7 @@ Write-Host '==================== 配置小结 ===================='
 if ($conn -eq '1') {
   Write-Host ('  连接方式：网线直连 ETHER')
   Write-Host ('  网卡：' + $speedText + '    MTU：' + $(if ($mtu -gt 0) { $mtu } else { '未知' }))
-  Write-Host ('  巨型帧：' + $(if ($jumboOk) { '满足（2.5G 且 MTU>=8034）' } else { '不满足，已用 1400 分片' }))
+  Write-Host ('  巨型帧：' + $(if ($jumboOk) { '满足（2.5G 且 MTU>=8034）' } else { '不满足' }))
 } else {
   Write-Host '  连接方式：WiFi / 路由器 UDP'
 }

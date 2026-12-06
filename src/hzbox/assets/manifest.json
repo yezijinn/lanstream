@@ -1,0 +1,254 @@
+[
+  {
+    "index": 1,
+    "category": 0,
+    "source": "05324.png",
+    "normalized_box": [
+      0.496875,
+      0.49375,
+      0.09375,
+      0.259375
+    ],
+    "area_fraction": 0.024316,
+    "distance_from_center": 0.006988,
+    "annotation_count": 2
+  },
+  {
+    "index": 2,
+    "category": 0,
+    "source": "01605.png",
+    "normalized_box": [
+      0.503906,
+      0.50625,
+      0.104688,
+      0.2625
+    ],
+    "area_fraction": 0.027481,
+    "distance_from_center": 0.00737,
+    "annotation_count": 2
+  },
+  {
+    "index": 3,
+    "category": 0,
+    "source": "04471.png",
+    "normalized_box": [
+      0.502406,
+      0.496941,
+      0.128894,
+      0.249629
+    ],
+    "area_fraction": 0.032176,
+    "distance_from_center": 0.003892,
+    "annotation_count": 4
+  },
+  {
+    "index": 4,
+    "category": 1,
+    "source": "02588.png",
+    "normalized_box": [
+      0.513281,
+      0.510938,
+      0.223438,
+      0.09375
+    ],
+    "area_fraction": 0.020947,
+    "distance_from_center": 0.017205,
+    "annotation_count": 1
+  },
+  {
+    "index": 5,
+    "category": 1,
+    "source": "09862.png",
+    "normalized_box": [
+      0.489343,
+      0.508865,
+      0.229483,
+      0.147861
+    ],
+    "area_fraction": 0.033932,
+    "distance_from_center": 0.013862,
+    "annotation_count": 2
+  },
+  {
+    "index": 6,
+    "category": 1,
+    "source": "09154.png",
+    "normalized_box": [
+      0.504239,
+      0.50425,
+      0.146195,
+      0.09448
+    ],
+    "area_fraction": 0.013813,
+    "distance_from_center": 0.006003,
+    "annotation_count": 2
+  },
+  {
+    "index": 7,
+    "category": 2,
+    "source": "03727.png",
+    "normalized_box": [
+      0.487067,
+      0.493296,
+      0.13144,
+      0.132496
+    ],
+    "area_fraction": 0.017415,
+    "distance_from_center": 0.014567,
+    "annotation_count": 4
+  },
+  {
+    "index": 8,
+    "category": 2,
+    "source": "01736.png",
+    "normalized_box": [
+      0.496885,
+      0.500653,
+      0.100482,
+      0.124096
+    ],
+    "area_fraction": 0.012469,
+    "distance_from_center": 0.003183,
+    "annotation_count": 2
+  },
+  {
+    "index": 9,
+    "category": 2,
+    "source": "07710.png",
+    "normalized_box": [
+      0.502326,
+      0.482057,
+      0.126182,
+      0.126055
+    ],
+    "area_fraction": 0.015906,
+    "distance_from_center": 0.018093,
+    "annotation_count": 2
+  },
+  {
+    "index": 10,
+    "category": 3,
+    "source": "07079.png",
+    "normalized_box": [
+      0.491406,
+      0.500781,
+      0.1375,
+      0.1625
+    ],
+    "area_fraction": 0.022344,
+    "distance_from_center": 0.008629,
+    "annotation_count": 1
+  },
+  {
+    "index": 11,
+    "category": 3,
+    "source": "06961.png",
+    "normalized_box": [
+      0.498828,
+      0.491406,
+      0.132031,
+      0.167187
+    ],
+    "area_fraction": 0.022074,
+    "distance_from_center": 0.008674,
+    "annotation_count": 2
+  },
+  {
+    "index": 12,
+    "category": 3,
+    "source": "06979.png",
+    "normalized_box": [
+      0.488334,
+      0.512585,
+      0.122313,
+      0.250283
+    ],
+    "area_fraction": 0.030613,
+    "distance_from_center": 0.01716,
+    "annotation_count": 2
+  },
+  {
+    "index": 13,
+    "category": 4,
+    "source": "06700.png",
+    "normalized_box": [
+      0.49783,
+      0.485026,
+      0.232928,
+      0.099103
+    ],
+    "area_fraction": 0.023084,
+    "distance_from_center": 0.01513,
+    "annotation_count": 1
+  },
+  {
+    "index": 14,
+    "category": 4,
+    "source": "07500.png",
+    "normalized_box": [
+      0.498914,
+      0.503011,
+      0.220255,
+      0.157386
+    ],
+    "area_fraction": 0.034665,
+    "distance_from_center": 0.003201,
+    "annotation_count": 1
+  },
+  {
+    "index": 15,
+    "category": 4,
+    "source": "06721.png",
+    "normalized_box": [
+      0.504866,
+      0.523248,
+      0.263841,
+      0.108131
+    ],
+    "area_fraction": 0.028529,
+    "distance_from_center": 0.023752,
+    "annotation_count": 1
+  },
+  {
+    "index": 16,
+    "category": 5,
+    "source": "09014.png",
+    "normalized_box": [
+      0.509954,
+      0.497466,
+      0.142449,
+      0.179836
+    ],
+    "area_fraction": 0.025617,
+    "distance_from_center": 0.010271,
+    "annotation_count": 2
+  },
+  {
+    "index": 17,
+    "category": 5,
+    "source": "08450.png",
+    "normalized_box": [
+      0.497364,
+      0.491492,
+      0.163717,
+      0.12118
+    ],
+    "area_fraction": 0.019839,
+    "distance_from_center": 0.008907,
+    "annotation_count": 2
+  },
+  {
+    "index": 18,
+    "category": 5,
+    "source": "10207.png",
+    "normalized_box": [
+      0.482648,
+      0.507286,
+      0.236691,
+      0.148669
+    ],
+    "area_fraction": 0.035189,
+    "distance_from_center": 0.01882,
+    "annotation_count": 2
+  }
+]

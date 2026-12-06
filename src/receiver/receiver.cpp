@@ -170,6 +170,7 @@ struct Config {
     std::string adapter_guid;
     std::string forward_ip;
     int         forward_port = 0;
+    bool        forward_obs = false;
     int         crop = 640;
     ProtoMode   protocol = ProtoMode::Ether;  // 缺省 ETHER：旧 config 无 protocol 仍按 ETHER
     uint16_t    listen_port = ether_stream::kDefaultPort;
@@ -288,6 +289,13 @@ static Config load_config(int argc, char* argv[]) {
         parseInt("Receiver", "listen_port", sportListen,
                  static_cast<int>(ether_stream::kDefaultPort), 1, 65535));
     c.forward_ip   = iniGet("Receiver", {"udp_forward_ip", "UdpForwardIp"}, "");
+    const std::string forwardFormat = iniGet("Receiver", {"udp_forward_format"}, "jpeg");
+    if (forwardFormat != "jpeg" && forwardFormat != "obs") {
+        es::err::config(c.config_path.c_str(), "Receiver", "udp_forward_format", forwardFormat.c_str(),
+                        "jpeg 或 obs", "在配置文件中将 udp_forward_format 改为 jpeg 或 obs 后重启。");
+        c.forward_ip.clear();
+    }
+    c.forward_obs = forwardFormat == "obs";
     std::string sport = iniGet("Receiver", {"udp_forward_port", "UdpForwardPort"}, "");
     std::string scrop = iniGet("Sender", {"crop", "Crop"}, "640");
     c.forward_port = sport.empty()
@@ -564,10 +572,11 @@ struct UdpForward {
     bool wsa = false;
     std::string targetIp;
     int targetPort = 0;
+    bool obs = false;
     es::err::RateState failRate;
     es::err::RateState sizeRate;
 
-    bool init(const std::string& ip, int port, const std::string& configPath) {
+    bool init(const std::string& ip, int port, bool useObs, const std::string& configPath) {
         const std::string& cfg_path_hint = configPath;
         if (ip.empty() || port <= 0) return false;
         WSADATA wsa_data{};
@@ -596,18 +605,38 @@ struct UdpForward {
         }
         targetIp = ip;
         targetPort = port;
-        std::printf("[信息] UDP 转发已启用：%s:%d\n", ip.c_str(), port);
+        obs = useObs;
+        std::printf("[信息] UDP 转发已启用：%s:%d，格式=%s\n", ip.c_str(), port,
+                    obs ? "OBS UDP（固定 1024B，末包补零）" : "单包 JPEG");
         return true;
     }
     void send(const unsigned char* data, size_t len) {
         if (sock == INVALID_SOCKET || len == 0) return;
+        if (obs) {
+            std::lock_guard<std::mutex> lock(obsMutex);
+            constexpr size_t packetSize = 1024;
+            for (size_t offset = 0; offset < len; offset += packetSize) {
+                const size_t count = std::min(packetSize, len - offset);
+                if (count == packetSize) {
+                    if (!sendPacket(data + offset, count)) return;
+                } else {
+                    unsigned char tail[packetSize]{};
+                    std::memcpy(tail, data + offset, count);
+                    sendPacket(tail, packetSize);
+                }
+            }
+            return;
+        }
         if (len > 65507) {
             es::err::logRate(sizeRate,
                 "[警告] UDP 转发跳过：数据=%zu 字节，超过 UDP 单包上限 65507；"
-                "下一步=降低 quality 或 crop 后重试；OBS 转发需要单包 JPEG。",
+                "下一步=降低 quality 或 crop，或按接收软件要求选择 OBS UDP 分包。",
                 len);
             return;
         }
+        sendPacket(data, len);
+    }
+    bool sendPacket(const unsigned char* data, size_t len) {
         const int rc = sendto(sock, reinterpret_cast<const char*>(data),
                               static_cast<int>(len), 0,
                               reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
@@ -618,8 +647,11 @@ struct UdpForward {
                 "下一步=检查目标 IP/端口/防火墙，或留空 udp_forward_ip 关闭转发。",
                 targetIp.c_str(), targetPort, err,
                 es::err::win32Reason(static_cast<DWORD>(err)).c_str());
+            return false;
         }
+        return true;
     }
+    std::mutex obsMutex;
     ~UdpForward() {
         if (sock != INVALID_SOCKET) { closesocket(sock); sock = INVALID_SOCKET; }
         if (wsa) { WSACleanup(); wsa = false; }
@@ -932,7 +964,7 @@ int runReceiver(int argc, char* argv[]) {
         return 5;
     }
     UdpForward fwd;
-    fwd.init(cfg.forward_ip, cfg.forward_port, cfg.config_path);
+    fwd.init(cfg.forward_ip, cfg.forward_port, cfg.forward_obs, cfg.config_path);
     tjhandle dec = tjInitDecompress();
     if (!dec) {
         es::err::log("[错误] 对象=JPEG解码器 原因=turbojpeg tjInitDecompress 返回空句柄"

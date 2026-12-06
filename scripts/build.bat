@@ -38,7 +38,7 @@ set "EXTERNAL=/external:W0 /external:I"%SDKINC%" /external:I"%SDKINC%\um" /exter
 set "CXXFLAGS=/std:c++17 /EHsc /O2 /utf-8 /W4 /WX /MT /nologo /DNDEBUG /D_WIN32_WINNT=0x0A00 /D_WINSOCK_DEPRECATED_NO_WARNINGS"
 set "INCLUDES=/I"%ROOT%\src\common" /I"%TJ%\include" /I"%SDKINC%" /I"%SDKINC%\um" /I"%SDKINC%\shared""
 set "LIBPATHS=/LIBPATH:"%TJ%\lib" /LIBPATH:"%SDKLIB%""
-set "LIBS=turbojpeg-static.lib d3d11.lib dxgi.lib dxguid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib user32.lib iphlpapi.lib gdi32.lib shell32.lib ole32.lib ws2_32.lib advapi32.lib comctl32.lib winmm.lib pdh.lib"
+set "LIBS=turbojpeg-static.lib d3d11.lib dxgi.lib dxguid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib user32.lib iphlpapi.lib gdi32.lib shell32.lib ole32.lib ws2_32.lib advapi32.lib comctl32.lib winmm.lib pdh.lib winhttp.lib"
 set "SECLINK=/GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA"
 
 if not exist "%ROOT%\bin" mkdir "%ROOT%\bin"
