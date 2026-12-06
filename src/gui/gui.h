@@ -66,6 +66,7 @@ public:
 private:
     std::wstring path_;
     std::vector<std::string> lines_;
+    bool utf8Bom_ = false;
 };
 
 struct ConfigData {
@@ -82,6 +83,8 @@ struct ConfigData {
     int quality = 100;
     int maxPayload = 1400;
     int udpRaw = 0;
+    bool udpDxjp = false;
+    bool udpRawChunked = false;
     std::string forwardIp;
     int forwardPort = 4455;
 
@@ -152,6 +155,7 @@ private:
     double fps_ = -1.0;
     bool lowFps_ = false;
     std::wstring logPath_;
+    long long logReadSize_ = -1;
 };
 
 // ---------- 共享内存预览（只读 SHM 头） ----------
@@ -182,7 +186,7 @@ private:
     int statusH_ = 0;
     bool statusWaiting_ = false;
     unsigned long lastTick_ = 0;
-    unsigned long long lastSeq_ = 0;
+    unsigned long long lastFrameTime_ = 0;
 };
 
 #endif // ETHER_STREAM_GUI_H

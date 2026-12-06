@@ -256,6 +256,7 @@ bool IniStore::exists() const {
 bool IniStore::load(const std::wstring& path, AppError& err) {
     path_ = path;
     lines_.clear();
+    utf8Bom_ = false;
     std::ifstream f(path_, std::ios::binary);
     if (!f) {
         err.what = L"找不到配置文件";
@@ -266,8 +267,7 @@ bool IniStore::load(const std::wstring& path, AppError& err) {
         return false;
     }
     std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (raw.size() >= 2 && static_cast<unsigned char>(raw[0]) == 0xFF &&
-        static_cast<unsigned char>(raw[1]) == 0xFE) {
+    if (raw.compare(0, 2, "\xFF\xFE") == 0 || raw.compare(0, 2, "\xFE\xFF") == 0) {
         err.what = L"配置文件编码不支持";
         err.why = L"文件是 UTF-16 编码，本程序只接受 UTF-8 或 GBK/ANSI。";
         err.next = L"用记事本另存为 UTF-8，或重新运行向导覆盖配置。";
@@ -276,7 +276,8 @@ bool IniStore::load(const std::wstring& path, AppError& err) {
         return false;
     }
     // 按行拆分，保留 CRLF 与注释
-    size_t pos = 0;
+    utf8Bom_ = raw.compare(0, 3, "\xEF\xBB\xBF") == 0;
+    size_t pos = utf8Bom_ ? 3 : 0;
     while (pos < raw.size()) {
         size_t e = raw.find('\n', pos);
         if (e == std::string::npos) { lines_.push_back(raw.substr(pos)); break; }
@@ -297,6 +298,7 @@ bool IniStore::save(AppError& err) const {
         err.code = L"CFG_WRITE";
         return false;
     }
+    if (utf8Bom_) f.write("\xEF\xBB\xBF", 3);
     for (const std::string& line : lines_) f.write(line.data(), static_cast<std::streamsize>(line.size()));
     f.close();
     if (!f) {
@@ -332,70 +334,58 @@ bool IniStore::save(AppError& err) const {
 
 std::string IniStore::get(const std::string& section, const std::string& key,
                           const std::string& def) const {
-    std::string sec;
     bool inSection = false;
     for (const std::string& line : lines_) {
-        std::string s = trim(line);
-        if (s.empty() || s[0] == ';' || s[0] == '#') continue;
-        if (s[0] == '[' && s.back() == ']') {
-            sec = trim(s.substr(1, s.size() - 2));
-            inSection = (sec == section);
+        std::string s = trim(line.substr(0, line.find_first_of(";#")));
+        if (s.empty()) continue;
+        if (s.front() == '[') {
+            const size_t end = s.find(']');
+            if (end != std::string::npos)
+                inSection = _stricmp(trim(s.substr(1, end - 1)).c_str(), section.c_str()) == 0;
             continue;
         }
         if (!inSection) continue;
         size_t eq = s.find('=');
         if (eq == std::string::npos) continue;
-        if (trim(s.substr(0, eq)) == key) return trim(s.substr(eq + 1));
+        if (_stricmp(trim(s.substr(0, eq)).c_str(), key.c_str()) == 0)
+            return trim(s.substr(eq + 1));
     }
     return def;
 }
 
 void IniStore::set(const std::string& section, const std::string& key, const std::string& value) {
-    std::string sec;
     bool inSection = false;
+    size_t insertAt = std::string::npos;
     for (size_t i = 0; i < lines_.size(); ++i) {
-        std::string s = trim(lines_[i]);
-        if (s.empty() || s[0] == ';' || s[0] == '#') continue;
-        if (s[0] == '[' && s.back() == ']') {
-            sec = trim(s.substr(1, s.size() - 2));
-            inSection = (sec == section);
+        auto& line = lines_[i];
+        const size_t comment = line.find_first_of(";#");
+        const size_t newline = line.find_first_of("\r\n");
+        std::string s = trim(line.substr(0, comment));
+        if (s.empty()) continue;
+        if (s.front() == '[') {
+            const size_t end = s.find(']');
+            if (end == std::string::npos) continue;
+            inSection = _stricmp(trim(s.substr(1, end - 1)).c_str(), section.c_str()) == 0;
+            if (inSection && insertAt == std::string::npos) insertAt = i + 1;
             continue;
         }
         if (!inSection) continue;
         size_t eq = s.find('=');
         if (eq == std::string::npos) continue;
-        if (trim(s.substr(0, eq)) != key) continue;
-        // 保留行尾换行
-        std::string tail;
-        if (!lines_[i].empty() && lines_[i].back() == '\n') tail = "\n";
-        lines_[i] = key + " = " + value + tail;
+        if (_stricmp(trim(s.substr(0, eq)).c_str(), key.c_str()) != 0) continue;
+        const std::string tail = comment != std::string::npos ? " " + line.substr(comment)
+                               : newline != std::string::npos ? line.substr(newline) : "";
+        line = key + " = " + value + tail;
         return;
     }
-    // 键不存在：插到目标节末尾，避免落到别的节里。
-    // 从后往前找最后一个 [section]；若其后紧跟另一个节头，则插到该节头之前。
-    {
-        size_t secEnd = lines_.size();
-        for (size_t i = 0; i < lines_.size(); ++i) {
-            std::string s = trim(lines_[i]);
-            if (s[0] == '[' && s.back() == ']' && trim(s.substr(1, s.size() - 2)) == section)
-                secEnd = i + 1;
-        }
-        if (secEnd < lines_.size()) {
-            // 插到节头之后（该节已有其它行，下一行仍属于本节）。
-            lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(secEnd),
-                          key + " = " + value + "\n");
-            return;
-        }
-        // 节头在文件末尾：节存在但无内容，追加到末尾即可。
+    if (insertAt == std::string::npos || insertAt == lines_.size()) {
+        if (!lines_.empty() && lines_.back().back() != '\n') lines_.back() += '\n';
+        if (insertAt == std::string::npos) lines_.push_back("[" + section + "]\n");
+        lines_.push_back(key + " = " + value + "\n");
+    } else {
+        lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(insertAt),
+                      key + " = " + value + "\n");
     }
-    // 无该节：新建节并追加。
-    bool hasSection = false;
-    for (const std::string& line : lines_) {
-        std::string s = trim(line);
-        if (s == "[" + section + "]") { hasSection = true; break; }
-    }
-    if (!hasSection) lines_.push_back("[" + section + "]\n");
-    lines_.push_back(key + " = " + value + "\n");
 }
 
 bool parseInt(const std::string& s, int lo, int hi, int& out) {
@@ -436,6 +426,8 @@ void ConfigData::readFrom(const IniStore& ini) {
     quality = std::atoi(ini.get("Sender", "quality", "100").c_str());
     maxPayload = std::atoi(ini.get("Sender", "max_payload", "1400").c_str());
     udpRaw = std::atoi(ini.get("Sender", "udp_raw", "0").c_str());
+    udpDxjp = ini.get("Sender", "udp_dxjp") == "1";
+    udpRawChunked = ini.get("Sender", "udp_raw_chunked") == "1";
     forwardIp = ini.get("Receiver", "udp_forward_ip");
     forwardPort = std::atoi(ini.get("Receiver", "udp_forward_port", "4455").c_str());
 }
@@ -456,6 +448,8 @@ void ConfigData::writeTo(IniStore& ini) const {
     ini.set("Sender", "quality", std::to_string(quality));
     ini.set("Sender", "max_payload", std::to_string(maxPayload));
     ini.set("Sender", "udp_raw", std::to_string(udpRaw));
+    ini.set("Sender", "udp_dxjp", udpDxjp ? "1" : "0");
+    ini.set("Sender", "udp_raw_chunked", udpRawChunked ? "1" : "0");
     ini.set("Receiver", "udp_forward_ip", forwardIp);
     ini.set("Receiver", "udp_forward_port", std::to_string(forwardPort));
 }
@@ -484,7 +478,7 @@ std::vector<AdapterInfo> listSystemAdapters() {
         return out;
     for (auto* a = head; a; a = a->Next) {
         if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
-        // 只列真实物理网卡：以太网/802.11，且必须有 6 字节 MAC 与 IPv4。
+        // ETHER 可用没有 IPv4 的有线网卡，UDP 专用的筛选由向导完成。
         // 排除 Meta/VPN/TAP/WSL vEthernet 等虚拟网卡，避免向导默认选中它们。
         if (a->IfType != IF_TYPE_ETHERNET_CSMACD && a->IfType != IF_TYPE_IEEE80211)
             continue;
@@ -535,7 +529,7 @@ std::vector<AdapterInfo> listSystemAdapters() {
                 break;
             }
         }
-        if (info.guid.empty() || info.ip.empty()) continue;
+        if (info.guid.empty()) continue;
         std::wstring lower = info.name;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
         if (lower.find(L"vethernet") != std::wstring::npos ||
@@ -700,40 +694,40 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
                 L"无需操作。",
                 L"网卡=" + cfgAdapter->name));
     }
-    // 7. MTU/分片匹配（D3）：ETHER 按 帧长=payload+34 与配置网卡 MTU 判定
-    {
-        const ULONG kFrameOverhead = 34;  // 14B 以太网头 + 20B FrameHeader
+    // 7. 分片大小影响发送端，接收端按协议头重组。
+    if (cfg.isSender()) {
+        const bool udp = cfg.activeProtocol() == "udp";
         std::wstring detail = L"当前值=" + std::to_wstring(cfg.maxPayload);
         if (cfg.maxPayload < 64 || cfg.maxPayload > 9000)
             out.push_back(makeDiag(L"分片与 MTU", 2, L"分片大小不在 64..9000 范围内。",
-                L"1G 网络用 1400；2.5G 巨型帧用 8000。到设置页修改。", detail));
-        else if (cfg.activeProtocol() == "udp" && cfg.maxPayload > 1400)
+                L"在设置页改为 1200（UDP）或 1400（直连）。", detail));
+        else if (udp && cfg.maxPayload + ether_stream::fragmentMtuOverhead(true) > 1500)
             out.push_back(makeDiag(L"分片与 MTU", 1,
-                L"UDP 模式分片偏大，超过标准 1500 MTU 可能被分片丢弃。",
-                L"建议改成 1200。", detail));
-        else if (cfg.activeProtocol() != "udp") {
+                L"当前 UDP 分片加上协议头后超过 1500 字节。",
+                L"普通网络建议改为 1200；使用巨型帧时请确认整条链路的 MTU。", detail));
+        else if (!udp) {
             // 找配置网卡（与"网卡链路"同源）
             auto adapters = listSystemAdapters();
             const AdapterInfo* cfgAdapter = nullptr;
             std::wstring want = utf8ToWide(cfg.adapterGuid);
             for (const AdapterInfo& a : adapters)
                 if (guidEqual(a.guid, want)) { cfgAdapter = &a; break; }
-            ULONG frame = static_cast<ULONG>(cfg.maxPayload) + kFrameOverhead;
+            ULONG frame = static_cast<ULONG>(cfg.maxPayload) + ether_stream::fragmentMtuOverhead(false);
             if (!cfgAdapter || cfgAdapter->mtu == 0) {
                 out.push_back(makeDiag(L"分片与 MTU", 1,
                     L"无法确定当前网卡 MTU，不能确认该分片是否可用。",
-                    L"到设置页确认网卡选择正确；1G 用 1400，2.5G 巨型帧需 MTU≥8034；开启 Jumbo Packet。",
-                    detail + L" 帧长=" + std::to_wstring(frame)));
+                    L"在设置页选定网卡。普通直连可用 1400，巨型帧须在链路两端开启。",
+                    detail + L" 所需 MTU=" + std::to_wstring(frame)));
             } else if (frame > cfgAdapter->mtu) {
                 out.push_back(makeDiag(L"分片与 MTU", 2,
                     L"当前网卡 MTU=" + std::to_wstring(cfgAdapter->mtu) +
-                        L"，帧长=" + std::to_wstring(frame) + L" 超过 MTU，会导致发送失败/画面传不过去。",
-                    L"1G 用 1400；2.5G 巨型帧需 MTU≥8034。到设置页改小分片，或在网卡属性开启 Jumbo Packet。",
+                        L"，分片和协议头合计 " + std::to_wstring(frame) + L" 字节，超过 MTU。",
+                    L"在设置页调小分片，或在链路两端网卡属性中开启巨型帧。",
                     detail + L" 网卡=" + cfgAdapter->name));
             } else {
                 out.push_back(makeDiag(L"分片与 MTU", 0,
                     L"当前网卡 MTU=" + std::to_wstring(cfgAdapter->mtu) +
-                        L"，帧长=" + std::to_wstring(frame) + L" 未超过 MTU。",
+                        L"，分片和协议头合计 " + std::to_wstring(frame) + L" 字节。",
                     L"无需操作。", detail));
             }
         } else
@@ -995,6 +989,7 @@ bool EngineProcess::start(const std::wstring& role, const std::wstring& configPa
     fps_ = -1.0;
     lowFps_ = false;
     lines_.clear();
+    logReadSize_ = -1;
     guiLog(L"启动引擎 role=" + role + L" pid=" + std::to_wstring(pid_));
     return true;
 }
@@ -1034,6 +1029,7 @@ bool EngineProcess::stop(AppError& err) {
 
 void EngineProcess::clearLog() {
     lines_.clear();
+    logReadSize_ = -1;
     if (!logPath_.empty()) {
         // CREATE_ALWAYS 重建而非 TRUNCATE_EXISTING，避免旧文件长度留下 NUL 空洞。
         HANDLE h = ::CreateFileW(logPath_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -1050,21 +1046,31 @@ void EngineProcess::refreshLog() {
     constexpr std::streamoff kTail = 64 * 1024;
     f.seekg(0, std::ios::end);
     std::streamoff size = f.tellg();
-    if (size <= 0) { lines_.clear(); fps_ = -1.0; lowFps_ = false; return; }
+    if (size < 0 || size == logReadSize_) return;
+    if (size == 0) {
+        lines_.clear();
+        fps_ = -1.0;
+        lowFps_ = false;
+        logReadSize_ = 0;
+        return;
+    }
     std::streamoff start = size > kTail ? size - kTail : 0;
     f.seekg(start, std::ios::beg);
     std::string raw(static_cast<size_t>(size - start), '\0');
     f.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+    raw.resize(static_cast<size_t>(f.gcount()));
+    logReadSize_ = start + static_cast<std::streamoff>(raw.size());
     if (start > 0) {
         // 丢弃被截断的第一行（可能不完整）。
         size_t nl = raw.find('\n');
         if (nl != std::string::npos) raw.erase(0, nl + 1);
+        else raw.clear();
     }
     std::vector<std::wstring> all;
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t e = raw.find('\n', pos);
-        if (e == std::string::npos) { all.push_back(utf8ToWide(raw.substr(pos))); break; }
+        if (e == std::string::npos) break; // 引擎可能正写入最后一行。
         std::string line = raw.substr(pos, e - pos);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         // 跳过清空/轮转残留的 NUL 空洞与空行，避免 UI 显示乱码或空白行。
@@ -1095,6 +1101,7 @@ void EngineProcess::refreshLog() {
             line.find(L"画面静止") != std::wstring::npos ||
             line.find(L"源端没有持续产生新帧") != std::wstring::npos)
             lowFps_ = true;
+        if (line.find(L"画面恢复") != std::wstring::npos) lowFps_ = false;
     }
 }
 
@@ -1112,7 +1119,7 @@ void Preview::reset() {
     bitmap_.Reset();
     width_ = 0;
     height_ = 0;
-    lastSeq_ = 0;
+    lastFrameTime_ = 0;
     statusW_ = 0;
     statusH_ = 0;
     statusWaiting_ = false;
@@ -1201,9 +1208,11 @@ void Preview::tick(ID2D1RenderTarget* rt, ID2D1Factory* factory) {
         (void)viewSize_;  // 尺寸已由 mappedW_/mappedH_ 表示，保留字段便于诊断扩展
 
         int idx = hdr->write_index;
-        if (idx < 0 || idx >= ether_stream::kShmSlots) idx = 0;
-        unsigned long long seq = hdr->frame_seq;
-        if (seq == lastSeq_ && bitmap_) {
+        ::MemoryBarrier();
+        const unsigned long long frameTime = hdr->timestamp_ns;
+        if (idx < 0 || idx >= ether_stream::kShmSlots || frameTime == 0) return;
+        // UDP 裸帧、分片帧与 ETHER 可以复用帧序号，接收端发布时间按帧更新。
+        if (frameTime == lastFrameTime_ && bitmap_) {
             // 等待帧时仅分辨率变化才重建状态串，避免每帧分配（见 AGENTS.md）。
             if (statusW_ != w || statusH_ != ht || !statusWaiting_) {
                 status_ = L"已连接 · " + std::to_wstring(w) + L"x" + std::to_wstring(ht) + L" · 等待新帧";
@@ -1221,7 +1230,7 @@ void Preview::tick(ID2D1RenderTarget* rt, ID2D1Factory* factory) {
         if (bitmap_ && width_ == w && height_ == ht) {
             HRESULT hrCopy = bitmap_->CopyFromMemory(nullptr, slot, rowStride);
             if (SUCCEEDED(hrCopy)) {
-                lastSeq_ = seq;
+                lastFrameTime_ = frameTime;
                 if (statusWaiting_ || statusW_ != w || statusH_ != ht) {
                     status_ = L"已连接 · " + std::to_wstring(w) + L"x" + std::to_wstring(ht);
                     statusW_ = w; statusH_ = ht; statusWaiting_ = false;
@@ -1248,7 +1257,7 @@ void Preview::tick(ID2D1RenderTarget* rt, ID2D1Factory* factory) {
         if (SUCCEEDED(hr)) {
             bitmap_ = bmp;
             width_ = w; height_ = ht;
-            lastSeq_ = seq;
+            lastFrameTime_ = frameTime;
             status_ = L"已连接 · " + std::to_wstring(w) + L"x" + std::to_wstring(ht);
             statusW_ = w; statusH_ = ht; statusWaiting_ = false;
         } else {

@@ -59,6 +59,11 @@ struct FrameHeader {
 #pragma pack(pop)
 static_assert(sizeof(FrameHeader) == 20, "FrameHeader must be 20 bytes");
 
+// MTU excludes the Ethernet link header. UDP adds an IPv4 and UDP header.
+constexpr unsigned fragmentMtuOverhead(bool udp) {
+    return sizeof(FrameHeader) + (udp ? 20u + 8u : 0u);
+}
+
 // ---------------------------------------------------------------------------
 // 3. 共享内存输出（接收端 -> AI 推理程序）
 // ---------------------------------------------------------------------------
@@ -79,7 +84,7 @@ struct ShmHeader {
     int32_t  channels;       // 固定 4 (BGRA)
     volatile long write_index;  // 最新帧槽位，0..kShmSlots-1
     uint32_t frame_seq;
-    uint64_t timestamp_ns;   // 接收端完成解码的 QPC 时间（100ns 单位）
+    uint64_t timestamp_ns;   // 接收端完成解码的 QPC 时间（纳秒）
     uint32_t slot_stride;    // 每槽字节数 = width*height*4
     uint32_t reserved;
 };

@@ -8,6 +8,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <cstdio>
+#include <string>
 
 class Npcap {
 public:
@@ -41,7 +42,7 @@ public:
         return inst;
     }
 
-    bool ok() const { return h_ != nullptr; }
+    bool ok() const { return h_ && open && sendpacket && next_ex && close && findalldevs && freealldevs; }
     const char* error() const { return err_; }
 
     fn_open open = nullptr;
@@ -62,8 +63,22 @@ public:
 
 private:
     Npcap() {
-        h_ = LoadLibraryA("wpcap.dll");
-        if (!h_) { snprintf(err_, sizeof(err_), "wpcap.dll not found"); return; }
+        wchar_t systemDir[MAX_PATH]{};
+        const UINT len = ::GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir));
+        if (len == 0 || len >= ARRAYSIZE(systemDir)) {
+            snprintf(err_, sizeof(err_), "无法读取 Windows 系统目录（Win32 %lu）", ::GetLastError());
+            return;
+        }
+        const std::wstring system(systemDir, len);
+        constexpr DWORD search = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        h_ = ::LoadLibraryExW((system + L"\\Npcap\\wpcap.dll").c_str(), nullptr, search);
+        if (!h_)
+            h_ = ::LoadLibraryExW((system + L"\\wpcap.dll").c_str(), nullptr, search);
+        if (!h_) {
+            snprintf(err_, sizeof(err_), "Windows 系统目录中的 Npcap 无法加载（Win32 %lu）",
+                     ::GetLastError());
+            return;
+        }
         open        = reinterpret_cast<fn_open>(GetProcAddress(h_, "pcap_open"));
         sendpacket  = reinterpret_cast<fn_sendpacket>(GetProcAddress(h_, "pcap_sendpacket"));
         next_ex     = reinterpret_cast<fn_next_ex>(GetProcAddress(h_, "pcap_next_ex"));
@@ -75,8 +90,8 @@ private:
         setfilter   = reinterpret_cast<fn_setfilter>(GetProcAddress(h_, "pcap_setfilter"));
         // Npcap 1.10+ 才有；缺失不影响抓包，只影响交付延迟。
         setmintocopy = reinterpret_cast<fn_setmintocopy>(GetProcAddress(h_, "pcap_setmintocopy"));
-        if (!open || !sendpacket || !next_ex || !close) {
-            snprintf(err_, sizeof(err_), "wpcap.dll missing required exports");
+        if (!ok()) {
+            snprintf(err_, sizeof(err_), "wpcap.dll 缺少收发网卡所需的接口");
         }
     }
     ~Npcap() { if (h_) FreeLibrary(h_); }

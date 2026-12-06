@@ -32,6 +32,7 @@
 #include "..\common\protocol.h"
 #include "..\common\errors.h"
 #include "..\common\udp_socket.h"
+#include "frame_reassembly.h"
 #include "..\common\ini_reader.h"
 
 #ifdef WIN32_LEAN_AND_MEAN
@@ -52,7 +53,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
-#include <map>
 #include <mutex>
 #include <share.h>
 #include <string>
@@ -70,10 +70,6 @@ static constexpr int      kSnapLen        = 65535;
 static constexpr int      kReadTimeoutMs  = 1000;     // 毫秒：pcap 读超时，兼顾退出响应
 static constexpr int      kFlagsPromisc   = Npcap::kPromiscuous | Npcap::kMaxResponsiveness;
 static constexpr uint32_t kLoopbackFlag   = 0x01;   // PCAP_IF_LOOPBACK
-static constexpr uint64_t kFragTimeoutMs  = 1000;   // 毫秒：半帧超时 1 秒
-static constexpr size_t   kMaxInflight    = 64;     // 帧：并发重组上限
-static constexpr uint32_t kMaxFragCount   = 4096;   // 片：单帧分片数上限
-static constexpr uint32_t kMaxFrameSize   = 8u * 1024u * 1024u; // 字节：单帧上限 8MB
 // 协议不匹配强提示：5 秒 0 帧一次性告警（不刷屏）。
 static constexpr uint64_t kNoFrameHintMs = 5000;
 static constexpr uint64_t kStatsIntervalMs = 2000;  // 毫秒：统计打印间隔
@@ -422,23 +418,10 @@ static std::string select_adapter(Npcap& np, const std::string& configured) {
 }
 
 // ---------------------------------------------------------------------------
-// 重组缓冲
-// ---------------------------------------------------------------------------
-struct PartialFrame {
-    uint32_t frame_seq = 0;
-    uint32_t frame_size = 0;
-    uint16_t frag_count = 0;
-    uint32_t got = 0;
-    uint32_t bytes = 0;
-    uint64_t first_ms = 0;
-    std::vector<std::vector<unsigned char>> frags;
-    std::vector<unsigned char> has;
-};
-
-// ---------------------------------------------------------------------------
 // 共享内存
 // ---------------------------------------------------------------------------
 struct Shm {
+    HANDLE writer = nullptr;
     HANDLE map = nullptr;
     HANDLE event = nullptr;
     unsigned char* base = nullptr;
@@ -448,14 +431,25 @@ struct Shm {
     std::mutex decodeMtx;
 
     bool create(int w, int h) {
+        writer = ::CreateMutexW(nullptr, FALSE, L"Local\\LanStreamFrameWriter_v1");
+        const DWORD writerError = ::GetLastError();
+        if (!writer) {
+            es::err::win32("建立共享内存发布端", writerError, "退出 LanStream 后重新打开接收端。");
+            return false;
+        }
+        if (writerError == ERROR_ALREADY_EXISTS) {
+            es::err::log("[错误] 当前 Windows 会话已有 LanStream 接收端在发布画面。"
+                         "下一步：停止已运行的接收端，再点击“开始”。");
+            return false;
+        }
         width = w; height = h;
         size_t total = shm_total_size(w, h);
         map = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                  0, static_cast<DWORD>(total), kShmName);
         DWORD mapErr = GetLastError();
         if (!map) {
-            es::err::win32("CreateFileMapping(共享内存)", mapErr,
-                           "确认没有另一个接收端占用共享内存，必要时重启后重试。");
+            es::err::win32("创建共享内存", mapErr,
+                           "查看系统错误。如果内存不足，可关闭其他程序或调小裁剪尺寸。");
             return false;
         }
         bool existed = (mapErr == ERROR_ALREADY_EXISTS);
@@ -507,9 +501,10 @@ struct Shm {
             // 复用已有布局，避免 stride 不一致写越界
             width = hdr->width;
             height = hdr->height;
+            hdr->timestamp_ns = 0;
             std::printf("[信息] 复用已有共享内存布局 %dx%d BGRA。\n", width, height);
         } else {
-            std::memset(base, 0, total);
+            // 新建页文件映射由系统清零，像素在发布前写入。
             hdr->magic = kShmMagic;
             hdr->width = width;
             hdr->height = height;
@@ -553,6 +548,7 @@ struct Shm {
         if (base) { UnmapViewOfFile(base); base = nullptr; }
         if (map) { CloseHandle(map); map = nullptr; }
         if (event) { CloseHandle(event); event = nullptr; }
+        if (writer) { CloseHandle(writer); writer = nullptr; }
     }
     Shm() = default;
     Shm(const Shm&) = delete;
@@ -646,8 +642,7 @@ struct UdpThreadCtx {
 
 static void udpThreadMain(UdpThreadCtx& ctx) {
     std::vector<unsigned char> buf(65535);
-    std::vector<unsigned char> jpeg;
-    std::map<uint32_t, PartialFrame> inflight;
+    FrameReassembly reassembly;
     RateState invalidRate, dimRate, decodeRate, reasmRate, udpRate;
     tjhandle dec = tjInitDecompress();
     if (!dec) {
@@ -655,19 +650,14 @@ static void udpThreadMain(UdpThreadCtx& ctx) {
                      "下一步：确认 turbojpeg.dll 存在且版本匹配。");
         return;
     }
-    auto cleanup_stale = [&]() {
-        const uint64_t now = now_ms();
-        for (auto it = inflight.begin(); it != inflight.end(); ) {
-            if (now - it->second.first_ms > kFragTimeoutMs) {
-                g_udpTimeout.fetch_add(1);
-                es::err::logRate(reasmRate,
-                    "[警告] UDP 帧序号=%u 分片重组超时（>%llu 毫秒），已丢弃。"
-                    "下一步：检查 WiFi/路由器链路、防火墙是否丢包，确认发送端仍在运行。",
-                    it->second.frame_seq,
-                    static_cast<unsigned long long>(kFragTimeoutMs));
-                it = inflight.erase(it);
-            } else ++it;
-        }
+    auto cleanup_stale = [&](uint64_t now) {
+        reassembly.expire(now, [&](uint32_t seq) {
+            g_udpTimeout.fetch_add(1);
+            es::err::logRate(reasmRate,
+                "[警告] UDP 帧序号=%u 分片未在 %llu 毫秒内收齐，已丢弃。"
+                "下一步：检查 WiFi 信号或网线连接是否稳定。",
+                seq, static_cast<unsigned long long>(FrameReassembly::kTimeoutMs));
+        });
     };
     auto invalid_packet = [&](uint32_t seq, const char* reason) {
         g_udpInvalid.fetch_add(1);
@@ -739,12 +729,12 @@ static void udpThreadMain(UdpThreadCtx& ctx) {
         uint32_t fromIp = 0;
         uint16_t fromPort = 0;
         int r = ctx.sock->recv(buf.data(), buf.size(), &fromIp, &fromPort);
-        (void)fromIp; (void)fromPort;
-        if (r == 0) { cleanup_stale(); continue; }
+        const uint64_t now = now_ms();
+        cleanup_stale(now);
+        if (r == 0) continue;
         if (r < 0) {
             es::err::logRate(udpRate,
                 "[错误] 对象=UDP接收 原因=recvfrom 失败。下一步：检查网络接口/防火墙；重启接收端。");
-            cleanup_stale();
             // 持久非超时错误会令 recvfrom 立即返回：睡 10ms 打断忙等，正常路径不受影响。
             ::Sleep(10);
             continue;
@@ -761,7 +751,6 @@ static void udpThreadMain(UdpThreadCtx& ctx) {
                                    seq, "UDP 裸JPEG")) {
                 g_udpRawFrames.fetch_add(1);
             }
-            cleanup_stale();
             continue;
         }
         if (static_cast<size_t>(r) < sizeof(FrameHeader)) {
@@ -771,74 +760,23 @@ static void udpThreadMain(UdpThreadCtx& ctx) {
         FrameHeader fh{};
         std::memcpy(&fh, buf.data(), sizeof(fh));
         if (fh.magic != kFrameMagic) { invalid_packet(fh.frame_seq, "帧头 magic 不符"); continue; }
-        if (fh.frag_count == 0 || fh.frag_index >= fh.frag_count) {
-            invalid_packet(fh.frame_seq, "分片序号越界"); continue;
-        }
-        if (fh.payload_size == 0) { invalid_packet(fh.frame_seq, "分片长度为 0"); continue; }
-        if (fh.frag_count > kMaxFragCount || fh.frame_size > kMaxFrameSize) {
-            invalid_packet(fh.frame_seq, "分片数或帧大小超限"); continue;
-        }
-        if (static_cast<size_t>(r) < sizeof(FrameHeader) + fh.payload_size) {
+        if (fh.payload_size > static_cast<size_t>(r) - sizeof(FrameHeader)) {
             invalid_packet(fh.frame_seq, "UDP 包实际长度小于声明长度"); continue;
         }
-        const uint32_t seq = fh.frame_seq;
-        auto it = inflight.find(seq);
-        if (it == inflight.end()) {
-            if (inflight.size() >= kMaxInflight) {
-                auto oldest = inflight.begin();
-                g_udpDrop.fetch_add(1);
-                es::err::logRate(reasmRate,
-                    "[警告] UDP 帧序号=%u 因并发重组已满（上限=%lu 帧）丢弃。"
-                    "下一步：降低帧率或检查链路丢包。",
-                    oldest->second.frame_seq, static_cast<unsigned long>(kMaxInflight));
-                inflight.erase(oldest);
-            }
-            PartialFrame pf;
-            pf.frame_seq = seq;
-            pf.frame_size = fh.frame_size;
-            pf.frag_count = fh.frag_count;
-            pf.first_ms = now_ms();
-            pf.frags.resize(fh.frag_count);
-            pf.has.assign(fh.frag_count, 0);
-            it = inflight.emplace(seq, std::move(pf)).first;
-        }
-        PartialFrame& pf = it->second;
-        if (pf.frame_size != fh.frame_size || pf.frag_count != fh.frag_count) {
-            g_udpDecodeErr.fetch_add(1);
+        const uint64_t source = (static_cast<uint64_t>(fromIp) << 16) | fromPort;
+        const auto frame = reassembly.push(fh, source, buf.data() + sizeof(FrameHeader), now);
+        if (frame.evicted) {
+            g_udpDrop.fetch_add(1);
             es::err::logRate(reasmRate,
-                "[警告] UDP 帧序号=%u 元数据冲突，已丢弃整帧。"
-                "下一步：重启收发两端后重试。", seq);
-            inflight.erase(it);
-            continue;
+                "[警告] UDP 重组队列已满，最早到达的未完成帧已丢弃。"
+                "下一步：检查链路丢包，或降低发射端帧率。");
         }
-        const uint16_t idx = fh.frag_index;
-        if (pf.has[idx] == 0) {
-            const unsigned char* pl = buf.data() + sizeof(FrameHeader);
-            pf.frags[idx].assign(pl, pl + fh.payload_size);
-            pf.has[idx] = 1;
-            ++pf.got;
-            pf.bytes += fh.payload_size;
-        }
-        if (pf.got != pf.frag_count) { cleanup_stale(); continue; }
-
-        jpeg.clear();
-        if (jpeg.capacity() < pf.frame_size) jpeg.reserve(pf.frame_size);
-        for (uint16_t i = 0; i < pf.frag_count; ++i)
-            jpeg.insert(jpeg.end(), pf.frags[i].begin(), pf.frags[i].end());
-        const uint32_t gotSize = pf.frame_size;
-        inflight.erase(it);
-        if (jpeg.size() != gotSize || jpeg.empty()) {
-            g_udpDecodeErr.fetch_add(1);
-            es::err::logRate(reasmRate,
-                "[警告] UDP 帧序号=%u 重组长度=%lu 与声明=%u 不符，已丢弃。"
-                "下一步：检查链路与版本一致性。", seq,
-                static_cast<unsigned long>(jpeg.size()), gotSize);
-            continue;
-        }
-        ctx.fwd->send(jpeg.data(), jpeg.size());
-        decode_and_publish(jpeg.data(), jpeg.size(), seq, "UDP 重组帧");
-        cleanup_stale();
+        if (frame.error) { invalid_packet(fh.frame_seq, frame.error); continue; }
+        if (!frame.data) continue;
+        ctx.fwd->send(frame.data, frame.size);
+        decode_and_publish(frame.data, frame.size, fh.frame_seq, "UDP 重组帧");
     }
+
     tjDestroy(dec);
     std::printf("[信息] UDP 接收线程已退出。\n");
 }
@@ -889,12 +827,12 @@ int runReceiver(int argc, char* argv[]) {
     }
 
     // ---------- ETHER 初始化（protocol=ether/auto） ----------
-    Npcap& np = Npcap::instance();
+    Npcap* np = etherOn ? &Npcap::instance() : nullptr;
     Npcap::pcap_t* pcap = nullptr;
     bool etherReady = false;
-    if (etherOn) {
-        if (!np.ok() || !np.open || !np.next_ex || !np.findalldevs) {
-            const char* why = np.ok() ? np.error() : "wpcap.dll not found";
+    if (np) {
+        if (!np->ok()) {
+            const char* why = np->error();
             if (cfg.protocol == ProtoMode::Auto) {
                 std::printf("[警告] AUTO 模式：ETHER 通道不可用（Npcap 不可用：%s），"
                             "继续 UDP 接收；如需 ETHER 请安装 Npcap 并以管理员运行。\n", why);
@@ -907,7 +845,7 @@ int runReceiver(int argc, char* argv[]) {
                 return 1;
             }
         } else {
-            std::string adapter = select_adapter(np, cfg.adapter_guid);
+            std::string adapter = select_adapter(*np, cfg.adapter_guid);
             if (adapter.empty()) {
                 if (cfg.protocol == ProtoMode::Auto) {
                     std::printf("[警告] AUTO 模式：ETHER 通道不可用（未找到 ETHER 网卡），"
@@ -918,7 +856,7 @@ int runReceiver(int argc, char* argv[]) {
                 }
             } else {
                 char errbuf[256] = {};
-                pcap = np.open(adapter.c_str(), kSnapLen, kFlagsPromisc,
+                pcap = np->open(adapter.c_str(), kSnapLen, kFlagsPromisc,
                                kReadTimeoutMs, nullptr, errbuf);
                 if (!pcap) {
                     if (cfg.protocol == ProtoMode::Auto) {
@@ -932,10 +870,10 @@ int runReceiver(int argc, char* argv[]) {
                         return 3;
                     }
                 } else {
-                    if (np.setmintocopy) {
-                        if (np.setmintocopy(pcap, 0) != 0) {
+                    if (np->setmintocopy) {
+                        if (np->setmintocopy(pcap, 0) != 0) {
                             std::printf("[警告] pcap_setmintocopy(0) 失败：%s；保持默认交付延迟，抓包不受影响。\n",
-                                        np.geterr ? np.geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）");
+                                        np->geterr ? np->geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）");
                         } else {
                             std::printf("[信息] pcap_setmintocopy(0) 已启用，降低抓包交付延迟。\n");
                         }
@@ -946,9 +884,9 @@ int runReceiver(int argc, char* argv[]) {
                     alignas(8) unsigned char fpbuf[64] = {};
                     auto* fp = reinterpret_cast<Npcap::bpf_program*>(fpbuf);
                     bool filterOk = true;
-                    if (np.compile && np.setfilter) {
-                        if (np.compile(pcap, fp, kBpfFilter, 1, 0) != 0) {
-                            const char* why = np.geterr ? np.geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
+                    if (np->compile && np->setfilter) {
+                        if (np->compile(pcap, fp, kBpfFilter, 1, 0) != 0) {
+                            const char* why = np->geterr ? np->geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
                             if (cfg.protocol == ProtoMode::Auto) {
                                 std::printf("[警告] AUTO 模式：pcap_compile 失败（%s），"
                                             "跳过 ETHER；UDP 继续接收。\n", why);
@@ -957,10 +895,10 @@ int runReceiver(int argc, char* argv[]) {
                                 std::printf("[错误] pcap_compile(%s) 失败：%s。\n"
                                             "下一步：检查 Npcap 是否完整安装，必要时重装。\n",
                                             kBpfFilter, why);
-                                np.close(pcap); WSACleanup(); return 4;
+                                np->close(pcap); WSACleanup(); return 4;
                             }
-                        } else if (np.setfilter(pcap, fp) != 0) {
-                            const char* why = np.geterr ? np.geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
+                        } else if (np->setfilter(pcap, fp) != 0) {
+                            const char* why = np->geterr ? np->geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
                             if (cfg.protocol == ProtoMode::Auto) {
                                 std::printf("[警告] AUTO 模式：pcap_setfilter 失败（%s），"
                                             "跳过 ETHER；UDP 继续接收。\n", why);
@@ -969,7 +907,7 @@ int runReceiver(int argc, char* argv[]) {
                                 std::printf("[错误] pcap_setfilter 失败：%s。\n"
                                             "下一步：以管理员权限重开控制面板再试；仍失败请重装 Npcap。\n",
                                             why);
-                                np.close(pcap); WSACleanup(); return 4;
+                                np->close(pcap); WSACleanup(); return 4;
                             }
                         }
                     } else {
@@ -978,7 +916,7 @@ int runReceiver(int argc, char* argv[]) {
                     if (filterOk) {
                         etherReady = true;
                     } else {
-                        np.close(pcap);
+                        np->close(pcap);
                         pcap = nullptr;
                     }
                 }
@@ -989,18 +927,17 @@ int runReceiver(int argc, char* argv[]) {
     // ---------- 共享内存 / 解码器（两路共用） ----------
     Shm shm;
     if (!shm.create(cfg.crop, cfg.crop)) {
-        if (pcap) np.close(pcap);
+        if (pcap) np->close(pcap);
         WSACleanup();
         return 5;
     }
     UdpForward fwd;
     fwd.init(cfg.forward_ip, cfg.forward_port, cfg.config_path);
-    std::vector<unsigned char> jpeg;  // 复用的 JPEG 组装缓冲，避免每帧分配
     tjhandle dec = tjInitDecompress();
     if (!dec) {
         es::err::log("[错误] 对象=JPEG解码器 原因=turbojpeg tjInitDecompress 返回空句柄"
                      "（DLL 缺失或不兼容）。下一步：确认 third_party/libjpeg-turbo/bin 中存在 turbojpeg.dll。");
-        if (pcap) np.close(pcap);
+        if (pcap) np->close(pcap);
         WSACleanup();
         return 6;
     }
@@ -1018,7 +955,7 @@ int runReceiver(int argc, char* argv[]) {
                             cfg.listen_port);
             } else {
                 tjDestroy(dec);
-                if (pcap) np.close(pcap);
+                if (pcap) np->close(pcap);
                 WSACleanup();
                 return 8;
             }
@@ -1039,46 +976,39 @@ int runReceiver(int argc, char* argv[]) {
         std::printf("[错误] AUTO 模式：UDP 与 ETHER 都未就绪，无法接收。"
                     "下一步：安装 Npcap 并以管理员运行，或改 protocol=udp 并检查端口占用/防火墙。\n");
         tjDestroy(dec);
-        if (pcap) np.close(pcap);
+        if (pcap) np->close(pcap);
         WSACleanup();
         return 9;
     }
 
     // ---------- ETHER 循环变量 ----------
-    std::map<uint32_t, PartialFrame> inflight;
-    uint64_t frames = 0, packets = 0, drop_timeout = 0, decode_err = 0;
+    FrameReassembly reassembly;
+    std::atomic<uint64_t> frames{0}, packets{0}, drop_timeout{0}, decode_err{0};
     uint64_t last_frames = 0, last_udpFrames = 0;
     uint64_t prevDecodeUs = 0, prevDecodeCnt = 0;
     uint64_t prevPublishUs = 0, prevPublishCnt = 0;
     uint64_t prevUdpDecodeUs = 0, prevUdpDecodeCnt = 0;
     uint64_t prevUdpPublishUs = 0, prevUdpPublishCnt = 0;
     auto last_stat = std::chrono::steady_clock::now();
-    auto start_time = last_stat;
-    uint64_t invalid_packets = 0;
-    bool mismatchHintShown = false;  // 协议不匹配强提示：仅一次，不刷屏
-    auto cleanup_stale = [&]() {
-        uint64_t now = now_ms();
-        for (auto it = inflight.begin(); it != inflight.end(); ) {
-            if (now - it->second.first_ms > kFragTimeoutMs) {
-                ++drop_timeout;
-                es::err::logRate(g_reasmRate,
-                    "[警告] 帧序号=%u 分片重组超时（等待超过 %llu 毫秒），已丢弃。"
-                    "原因：链路丢片或对端发送中断。下一步：检查网线/2.5G 链路，"
-                    "确认发送端仍在运行。",
-                    it->second.frame_seq,
-                    static_cast<unsigned long long>(kFragTimeoutMs));
-                it = inflight.erase(it);
-            } else {
-                ++it;
-            }
-        }
+    auto last_frame_at = last_stat;
+    uint64_t packets_at_last_frame = 0;
+    std::atomic<uint64_t> invalid_packets{0};
+    bool noFrameHintShown = false;
+    auto cleanup_stale = [&](uint64_t now) {
+        reassembly.expire(now, [&](uint32_t seq) {
+            drop_timeout.fetch_add(1, std::memory_order_relaxed);
+            es::err::logRate(g_reasmRate,
+                "[警告] ETHER 帧序号=%u 分片未在 %llu 毫秒内收齐，已丢弃。"
+                "下一步：检查直连网线和两端的巨型帧设置。",
+                seq, static_cast<unsigned long long>(FrameReassembly::kTimeoutMs));
+        });
     };
     auto invalid_packet = [&](uint32_t seq, const char* reason) {
-        ++invalid_packets;
+        const auto total = invalid_packets.fetch_add(1, std::memory_order_relaxed) + 1;
         es::err::logRate(g_invalidRate,
             "[警告] 帧序号=%u 收到非法包，原因=%s（累计非法包=%llu）。"
             "下一步：确认收发两端使用同一协议版本、crop 一致、无其他程序占用该 EtherType。",
-            seq, reason, static_cast<unsigned long long>(invalid_packets));
+            seq, reason, static_cast<unsigned long long>(total));
     };
 
     SetConsoleCtrlHandler(ctrl_handler, TRUE);
@@ -1092,12 +1022,16 @@ int runReceiver(int argc, char* argv[]) {
             std::chrono::duration_cast<std::chrono::milliseconds>(now - last_stat).count());
         if (elapsed_ms < kStatsIntervalMs) return;
         double sec = static_cast<double>(elapsed_ms) / 1000.0;
-        double fps = (static_cast<double>(frames - last_frames)
-                      + static_cast<double>(g_udpFrames.load() - last_udpFrames)) / sec;
+        const auto etherFrames = frames.load(std::memory_order_relaxed);
+        const auto etherPackets = packets.load(std::memory_order_relaxed);
+        const auto udpFrames = g_udpFrames.load();
+        const auto udpPackets = g_udpPackets.load();
+        const auto udpTimeouts = g_udpTimeout.load();
+        const bool gotFrame = etherFrames != last_frames || udpFrames != last_udpFrames;
+        double fps = (static_cast<double>(etherFrames - last_frames)
+                      + static_cast<double>(udpFrames - last_udpFrames)) / sec;
         uint64_t dUs = g_decodeStat.us.load(), dCnt = g_decodeStat.cnt.load();
         uint64_t pUs = g_publishStat.us.load(), pCnt = g_publishStat.cnt.load();
-        uint64_t dAvgUs = dCnt > prevDecodeCnt ? (dUs - prevDecodeUs) / (dCnt - prevDecodeCnt) : 0;
-        uint64_t pAvgUs = pCnt > prevPublishCnt ? (pUs - prevPublishUs) / (pCnt - prevPublishCnt) : 0;
         uint64_t dMaxUs = g_decodeStat.maxUs.exchange(0);
         uint64_t pMaxUs = g_publishStat.maxUs.exchange(0);
         // UDP 延迟与 ETHER 口径一致：完整帧到达 -> 解码完成 -> 共享内存发布。
@@ -1107,79 +1041,93 @@ int runReceiver(int argc, char* argv[]) {
         uint64_t upAvgUs = upCnt > prevUdpPublishCnt ? (upUs - prevUdpPublishUs) / (upCnt - prevUdpPublishCnt) : 0;
         uint64_t udMaxUs = g_udpDecodeStat.maxUs.exchange(0);
         uint64_t upMaxUs = g_udpPublishStat.maxUs.exchange(0);
-        std::printf("[统计] fps=%.1f  完整帧=%llu(其中UDP %llu)  收包=%llu(其中UDP %llu)  "                    "丢弃/超时=%llu  解码失败=%llu  非法包=%llu  到达→解码=%lluus(最大值%lluus)  "
+        const auto decoded = (dCnt - prevDecodeCnt) + (udCnt - prevUdpDecodeCnt);
+        const auto published = (pCnt - prevPublishCnt) + (upCnt - prevUdpPublishCnt);
+        const auto decodeAvg = decoded ? ((dUs - prevDecodeUs) + (udUs - prevUdpDecodeUs)) / decoded : 0;
+        const auto publishAvg = published ? ((pUs - prevPublishUs) + (upUs - prevUdpPublishUs)) / published : 0;
+        std::printf("[统计] fps=%.1f  完整帧=%llu(其中UDP %llu)  收包=%llu(其中UDP %llu)  "
+                    "丢弃/超时=%llu  解码失败=%llu  非法包=%llu  到达→解码=%lluus(最大值%lluus)  "
                     "解码→发布=%lluus(最大值%lluus)\n",
                     fps,
-                    static_cast<unsigned long long>(frames + g_udpFrames.load()),
-                    static_cast<unsigned long long>(g_udpFrames.load()),
-                    static_cast<unsigned long long>(packets + g_udpPackets.load()),
-                    static_cast<unsigned long long>(g_udpPackets.load()),
-                    static_cast<unsigned long long>(drop_timeout + decode_err + g_udpDrop.load()),
-                    static_cast<unsigned long long>(decode_err + g_udpDecodeErr.load()),
-                    static_cast<unsigned long long>(invalid_packets + g_udpInvalid.load()),
-                    static_cast<unsigned long long>(dAvgUs + udAvgUs),
+                    static_cast<unsigned long long>(etherFrames + udpFrames),
+                    static_cast<unsigned long long>(udpFrames),
+                    static_cast<unsigned long long>(etherPackets + udpPackets),
+                    static_cast<unsigned long long>(udpPackets),
+                    static_cast<unsigned long long>(drop_timeout.load(std::memory_order_relaxed) +
+                                                    g_udpDrop.load() + udpTimeouts),
+                    static_cast<unsigned long long>(decode_err.load(std::memory_order_relaxed) +
+                                                    g_udpDecodeErr.load()),
+                    static_cast<unsigned long long>(invalid_packets.load(std::memory_order_relaxed) +
+                                                    g_udpInvalid.load()),
+                    static_cast<unsigned long long>(decodeAvg),
                     static_cast<unsigned long long>(std::max(dMaxUs, udMaxUs)),
-                    static_cast<unsigned long long>(pAvgUs + upAvgUs),
+                    static_cast<unsigned long long>(publishAvg),
                     static_cast<unsigned long long>(std::max(pMaxUs, upMaxUs)));
         if (udpOn) {
             std::printf("[统计UDP] 收包=%llu  完整帧=%llu(其中裸JPEG %llu)  丢弃=%llu  "
                         "解码失败=%llu  非法包=%llu  重组超时=%llu  "
                         "完整帧→解码=%lluus(最大%lluus)  解码→发布=%lluus(最大%lluus)\n",
-                        static_cast<unsigned long long>(g_udpPackets.load()),
-                        static_cast<unsigned long long>(g_udpFrames.load()),
+                        static_cast<unsigned long long>(udpPackets),
+                        static_cast<unsigned long long>(udpFrames),
                         static_cast<unsigned long long>(g_udpRawFrames.load()),
                         static_cast<unsigned long long>(g_udpDrop.load()),
                         static_cast<unsigned long long>(g_udpDecodeErr.load()),
                         static_cast<unsigned long long>(g_udpInvalid.load()),
-                        static_cast<unsigned long long>(g_udpTimeout.load()),
+                        static_cast<unsigned long long>(udpTimeouts),
                         static_cast<unsigned long long>(udAvgUs),
                         static_cast<unsigned long long>(udMaxUs),
                         static_cast<unsigned long long>(upAvgUs),
                         static_cast<unsigned long long>(upMaxUs));
         }
         last_stat = now;
-        last_frames = frames;
-        last_udpFrames = g_udpFrames.load();
+        last_frames = etherFrames;
+        last_udpFrames = udpFrames;
         prevDecodeUs = dUs; prevDecodeCnt = dCnt;
         prevPublishUs = pUs; prevPublishCnt = pCnt;
         prevUdpDecodeUs = udUs; prevUdpDecodeCnt = udCnt;
         prevUdpPublishUs = upUs; prevUdpPublishCnt = upCnt;
 
-        // 5 秒内 0 帧时给一次性强提示：协议/端口不一致或发送端未启动，避免静默 0 帧。
-        if (!mismatchHintShown) {
-            uint64_t sinceStart = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time).count());
-            uint64_t totalFrames = frames + g_udpFrames.load();
-            if (sinceStart >= kNoFrameHintMs && totalFrames == 0) {
-                mismatchHintShown = true;
-                std::printf("[提示] 启动 %llu 秒仍收到 0 帧。当前协议=%s，%s。"
-                            "可能原因：①两端 protocol 不一致（本端=%s，对端可能是 %s）；"
-                            "②两端 port/listen_port 不一致（本端监听=%u）；③发送端未启动；"
-                            "④防火墙/网线阻断。下一步：运行控制面板【5 自检】或【6 诊断】，"
-                            "确认两端 protocol 与端口一致后重启。\n",
-                            static_cast<unsigned long long>(sinceStart / 1000),
-                            protoName,
-                            cfg.protocol == ProtoMode::Udp || cfg.protocol == ProtoMode::Auto
-                                ? "UDP 已监听" : "等待 ETHER 帧",
-                            protoName,
-                            cfg.protocol == ProtoMode::Auto ? "ether/udp" :
-                            (cfg.protocol == ProtoMode::Udp ? "ether" : "udp"),
+        if (gotFrame) {
+            if (noFrameHintShown) std::printf("[信息] 已恢复接收画面。\n");
+            noFrameHintShown = false;
+            last_frame_at = now;
+            packets_at_last_frame = etherPackets + udpPackets;
+        } else if (!noFrameHintShown && now - last_frame_at >= std::chrono::milliseconds(kNoFrameHintMs)) {
+            noFrameHintShown = true;
+            if (etherPackets + udpPackets != packets_at_last_frame) {
+                std::printf("[提示] 已收到网络数据，但没有新的完整画面。"
+                            "下一步：查看前面的丢片或解码提示，确认两端裁剪尺寸一致。\n");
+            } else if (udpReady && etherReady) {
+                std::printf("[提示] UDP 端口 %u 和 ETHER 网卡均未收到新的画面数据。"
+                            "下一步：确认发射端正在运行且画面有变化；对照发射端的连接方式检查对应地址。\n",
                             static_cast<unsigned>(cfg.listen_port));
+            } else if (udpReady) {
+                std::printf("[提示] UDP 端口 %u 未收到新的画面数据。"
+                            "下一步：确认发射端画面有变化，目标 IPv4 是本机地址，且端口一致并已放行。\n",
+                            static_cast<unsigned>(cfg.listen_port));
+            } else {
+                std::printf("[提示] ETHER 网卡未收到新的画面数据。"
+                            "下一步：确认发射端画面有变化，已填写本机直连网卡的 MAC，且两端选择了直连网卡。\n");
             }
         }
     };
 
-    // UDP-only 时无 ETHER 抓包：等 g_stop，按 100ms 睡眠避免忙等，直到 Ctrl+C。
-    if (!etherReady) {
+    // 日志文件或管道写入可能阻塞，ETHER 收包线程不承担定时统计输出。
+    auto runStats = [&] {
         while (!g_stop.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            printStats();
+            if (!g_stop.load()) printStats();
         }
-    }
+    };
+    std::thread statsThread;
+    if (etherReady) statsThread = std::thread(runStats);
+    else runStats();
     while (etherReady && !g_stop.load()) {
         Npcap::pkthdr* hdr = nullptr;
         const unsigned char* data = nullptr;
-        int r = np.next_ex(pcap, &hdr, &data);
+        int r = np->next_ex(pcap, &hdr, &data);
+        const uint64_t now = now_ms();
+        cleanup_stale(now);
 
         if (r == 1) {
             if (!hdr || !data || hdr->caplen < 14 + sizeof(FrameHeader)) {
@@ -1195,87 +1143,33 @@ int runReceiver(int argc, char* argv[]) {
             if (fh.magic != kFrameMagic) {
                 invalid_packet(fh.frame_seq, "帧头 magic 不符"); continue;
             }
-            if (fh.frag_count == 0 || fh.frag_index >= fh.frag_count) {
-                invalid_packet(fh.frame_seq, "分片序号越界"); continue;
-            }
-            if (fh.payload_size == 0) {
-                invalid_packet(fh.frame_seq, "分片长度为 0"); continue;
-            }
-            if (fh.frag_count > kMaxFragCount || fh.frame_size > kMaxFrameSize) {
-                invalid_packet(fh.frame_seq, "分片数或帧大小超限"); continue;
-            }
-            uint32_t need = 14u + sizeof(FrameHeader) + fh.payload_size;
-            if (hdr->caplen < need) {
+            constexpr size_t overhead = 14 + sizeof(FrameHeader);
+            if (fh.payload_size > hdr->caplen - overhead) {
                 invalid_packet(fh.frame_seq, "实际捕获长度小于声明长度"); continue;
             }
-            ++packets;
+            packets.fetch_add(1, std::memory_order_relaxed);
 
-            uint32_t seq = fh.frame_seq;
-            auto it = inflight.find(seq);
-            if (it == inflight.end()) {
-                if (inflight.size() >= kMaxInflight) {
-                    auto oldest = inflight.begin();
-                    ++drop_timeout;
-                    es::err::logRate(g_reasmRate,
-                        "[警告] 帧序号=%u 因并发重组已满（上限=%lu 帧）被丢弃。"
-                        "原因：多个帧长时间未收齐或链路丢片。下一步：检查链路质量与发送端帧率。",
-                        oldest->second.frame_seq,
-                        static_cast<unsigned long>(kMaxInflight));
-                    inflight.erase(oldest);
-                }
-                PartialFrame pf;
-                pf.frame_seq = seq;
-                pf.frame_size = fh.frame_size;
-                pf.frag_count = fh.frag_count;
-                pf.first_ms = now_ms();
-                pf.frags.resize(fh.frag_count);
-                pf.has.assign(fh.frag_count, 0);
-                it = inflight.emplace(seq, std::move(pf)).first;
-            }
-            PartialFrame& pf = it->second;
-            if (pf.frame_size != fh.frame_size || pf.frag_count != fh.frag_count) {
-                ++decode_err;
+            // ETHER 帧头中的源 MAC 和帧序号共同标识一帧。
+            uint64_t source = 0;
+            std::memcpy(&source, data + 6, 6);
+            const auto tLastFrag = std::chrono::steady_clock::now();
+            const auto frame = reassembly.push(fh, source, data + overhead, now);
+            if (frame.evicted) {
+                drop_timeout.fetch_add(1, std::memory_order_relaxed);
                 es::err::logRate(g_reasmRate,
-                    "[警告] 帧序号=%u 元数据冲突（已有 size=%u/片=%u，收到 size=%u/片=%u），已丢弃整帧。"
-                    "原因：同一帧序号被不同帧复用或收发不同步。下一步：重启收发两端后重试。",
-                    seq, pf.frame_size, pf.frag_count, fh.frame_size, fh.frag_count);
-                inflight.erase(it);
-                continue;
+                    "[警告] ETHER 重组队列已满，最早到达的未完成帧已丢弃。"
+                    "下一步：检查链路丢包，或降低发射端帧率。");
             }
-            uint16_t idx = fh.frag_index;
-            if (pf.has[idx] == 0) {
-                const unsigned char* pl = data + 14 + sizeof(FrameHeader);
-                pf.frags[idx].assign(pl, pl + fh.payload_size);
-                pf.has[idx] = 1;
-                ++pf.got;
-                pf.bytes += fh.payload_size;
-            }
-
-            if (pf.got == pf.frag_count) {
-                const auto tLastFrag = std::chrono::steady_clock::now();
-                jpeg.clear();
-                if (jpeg.capacity() < pf.frame_size) jpeg.reserve(pf.frame_size);
-                for (uint16_t i = 0; i < pf.frag_count; ++i)
-                    jpeg.insert(jpeg.end(), pf.frags[i].begin(), pf.frags[i].end());
-                uint32_t got_seq = pf.frame_seq;
-                uint32_t got_size = pf.frame_size;
-                inflight.erase(it);
-
-                if (jpeg.size() != got_size || jpeg.empty()) {
-                    ++decode_err;
-                    es::err::logRate(g_reasmRate,
-                        "[警告] 帧序号=%u 重组结果长度=%lu 与声明=%u 不符，已丢弃。"
-                        "原因：分片丢失或重复。下一步：检查链路，确认发送端与接收端版本一致。",
-                        got_seq, static_cast<unsigned long>(jpeg.size()), got_size);
-                    continue;
-                }
-                fwd.send(jpeg.data(), jpeg.size());
+            if (frame.error) { invalid_packet(fh.frame_seq, frame.error); continue; }
+            if (frame.data) {
+                const uint32_t got_seq = fh.frame_seq;
+                fwd.send(frame.data, frame.size);
 
                 int jw = 0, jh = 0, js = 0, jc = 0;
-                unsigned long header_size = static_cast<unsigned long>(jpeg.size());
-                if (tjDecompressHeader3(dec, jpeg.data(), header_size,
+                unsigned long header_size = static_cast<unsigned long>(frame.size);
+                if (tjDecompressHeader3(dec, frame.data, header_size,
                                         &jw, &jh, &js, &jc) != 0) {
-                    ++decode_err;
+                    decode_err.fetch_add(1, std::memory_order_relaxed);
                     es::err::logRate(g_dimRate,
                         "[错误] 帧序号=%u JPEG 头读取失败：%s，已跳过。"
                         "下一步：确认发送端 JPEG 数据完整、两端 turbojpeg 版本一致。",
@@ -1283,7 +1177,7 @@ int runReceiver(int argc, char* argv[]) {
                     continue;
                 }
                 if (jw != shm.width || jh != shm.height) {
-                    ++decode_err;
+                    decode_err.fetch_add(1, std::memory_order_relaxed);
                     es::err::logRate(g_dimRate,
                         "[错误] 帧序号=%u 尺寸不符：期望=%dx%d（共享内存/crop） 实际=%dx%d（JPEG头），已跳过。"
                         "原因：收发两端 crop 不一致。下一步：把两端 config.ini [Sender] crop 改为相同值后重启。",
@@ -1294,19 +1188,19 @@ int runReceiver(int argc, char* argv[]) {
                 std::lock_guard<std::mutex> lock(shm.decodeMtx);
                 int nextSlot = shm.next_slot_index();
                 if (nextSlot < 0) {
-                    ++decode_err;
+                    decode_err.fetch_add(1, std::memory_order_relaxed);
                     es::err::logRate(g_decodeRate,
                         "[错误] 帧序号=%u 无法取得共享内存槽位，已跳过。"
                         "下一步：检查共享内存是否已初始化。", got_seq);
                     continue;
                 }
                 unsigned char* slot = shm_slot(shm.base, nextSlot);
-                unsigned long jpeg_size = static_cast<unsigned long>(jpeg.size());
-                int rc = tjDecompress2(dec, jpeg.data(), jpeg_size, slot,
+                unsigned long jpeg_size = static_cast<unsigned long>(frame.size);
+                int rc = tjDecompress2(dec, frame.data, jpeg_size, slot,
                                        shm.width, shm.width * 4, shm.height,
                                        TJPF_BGRA, 0);
                 if (rc != 0) {
-                    ++decode_err;
+                    decode_err.fetch_add(1, std::memory_order_relaxed);
                     es::err::logRate(g_decodeRate,
                         "[错误] 帧序号=%u JPEG 解码失败：%s（期望=%dx%d），已跳过。"
                         "下一步：确认 JPEG 数据完整、两端 crop 一致。",
@@ -1329,34 +1223,31 @@ int runReceiver(int argc, char* argv[]) {
                                  static_cast<unsigned long long>(pubUs));
                     std::fflush(g_latencyLog);
                 }
-                ++frames;
+                frames.fetch_add(1, std::memory_order_relaxed);
             }
-        } else if (r == 0) {
-            cleanup_stale();
-        } else {
-            const char* e = np.geterr ? np.geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
+        } else if (r != 0) {
+            const char* e = np->geterr ? np->geterr(pcap) : "驱动未提供错误文本（可运行控制面板选【6 一键诊断】进一步定位）";
             es::err::pcap("pcap_next_ex(抓包)", e,
                           "回控制面板选【6 一键诊断】检查网卡/驱动；必要时选【1 配置向导】重配。");
             fatal = true;
             break;
         }
-        cleanup_stale();
 
-        printStats();
     }
 
     // 退出：先置停止标志，使 UDP 线程 recv 超时（<=200ms）后退出；再 join。
     g_stop.store(true);
+    if (statsThread.joinable()) statsThread.join();
     if (udpThread.joinable()) udpThread.join();
     tjDestroy(dec);
-    if (pcap) np.close(pcap);
+    if (pcap) np->close(pcap);
     SetConsoleCtrlHandler(ctrl_handler, FALSE);
     WSACleanup();
     std::printf("[接收端] 已退出。累计完整帧=%llu 收包=%llu 丢弃/超时=%llu"
                 " UDP完整帧=%llu UDP收包=%llu\n",
-                static_cast<unsigned long long>(frames),
-                static_cast<unsigned long long>(packets),
-                static_cast<unsigned long long>(drop_timeout + decode_err),
+                static_cast<unsigned long long>(frames.load()),
+                static_cast<unsigned long long>(packets.load()),
+                static_cast<unsigned long long>(drop_timeout.load()),
                 static_cast<unsigned long long>(g_udpFrames.load()),
                 static_cast<unsigned long long>(g_udpPackets.load()));
     return fatal ? 7 : 0;

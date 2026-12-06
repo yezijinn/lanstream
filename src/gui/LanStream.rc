@@ -2,6 +2,8 @@
 // Pure ASCII to avoid rc.exe ANSI codepage decoding issues on zh-CN systems.
 #include <winver.h>
 
+1 ICON "lanstream.ico"
+
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION    1,0,0,0
 PRODUCTVERSION 1,0,0,0
@@ -36,3 +38,22 @@ BEGIN
 END
 
 // Per-Monitor V2 DPI awareness + asInvoker: see LanStream.manifest, embedded by /MANIFEST.
+
+101 RCDATA "../hzbox/assets/01.png"
+102 RCDATA "../hzbox/assets/02.png"
+103 RCDATA "../hzbox/assets/03.png"
+104 RCDATA "../hzbox/assets/04.png"
+105 RCDATA "../hzbox/assets/05.png"
+106 RCDATA "../hzbox/assets/06.png"
+107 RCDATA "../hzbox/assets/07.png"
+108 RCDATA "../hzbox/assets/08.png"
+109 RCDATA "../hzbox/assets/09.png"
+110 RCDATA "../hzbox/assets/10.png"
+111 RCDATA "../hzbox/assets/11.png"
+112 RCDATA "../hzbox/assets/12.png"
+113 RCDATA "../hzbox/assets/13.png"
+114 RCDATA "../hzbox/assets/14.png"
+115 RCDATA "../hzbox/assets/15.png"
+116 RCDATA "../hzbox/assets/16.png"
+117 RCDATA "../hzbox/assets/17.png"
+118 RCDATA "../hzbox/assets/18.png"

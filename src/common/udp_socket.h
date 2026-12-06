@@ -29,7 +29,7 @@ namespace ether_stream {
 // 发送缓冲 4MB。未绑定时由 OS 路由选择出接口。
 class UdpSender {
 public:
-    bool open(const std::string& bindIp, const char* configPath,
+    bool open(const std::string& bindIp, unsigned interfaceIndex, const char* configPath,
               const std::string& adapterGuid) {
         sock_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (sock_ == INVALID_SOCKET) {
@@ -64,6 +64,17 @@ public:
                              "可继续发送；若吞吐偏低请检查系统socket缓冲上限。");
         }
         if (!bindIp.empty()) {
+            // IP_UNICAST_IF uses a network-order interface index. Binding only
+            // the address can leave the outbound adapter choice to routing metrics.
+            const unsigned networkIndex = ::htonl(interfaceIndex);
+            if (::setsockopt(sock_, IPPROTO_IP, IP_UNICAST_IF,
+                             reinterpret_cast<const char*>(&networkIndex),
+                             sizeof(networkIndex)) != 0) {
+                es::err::winsock("指定 UDP 发射网卡", WSAGetLastError(),
+                    "检查所选网卡是否仍在线；在设置页重选网卡，或使用自动选卡。");
+                close();
+                return false;
+            }
             sockaddr_in local{};
             local.sin_family = AF_INET;
             local.sin_port = 0;  // 临时端口，接收端按源地址回包不需要固定源端口
@@ -71,7 +82,7 @@ public:
                 es::err::config(configPath ? configPath : "config.ini", "Sender",
                                 "adapter_guid", adapterGuid.c_str(),
                                 "对应网卡须有合法 IPv4 地址",
-                                "回控制面板【1 配置向导】重选网卡；或清空 adapter_guid 走 OS 默认路由。");
+                                "在设置页重选网卡，或使用自动选卡。");
                 close();
                 return false;
             }

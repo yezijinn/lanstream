@@ -1,5 +1,6 @@
-﻿// gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
+// gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
 #include "gui.h"
+#include "../common/protocol.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -9,10 +10,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <map>
 #include <memory>
+#include <string_view>
 
 using Microsoft::WRL::ComPtr;
 
@@ -91,19 +94,22 @@ enum {
     CMD_SAVE, CMD_WIZARD, CMD_OPEN_CFGDIR, CMD_ABOUT, CMD_COPY_DIAG,
     CMD_WIZ_NEXT, CMD_WIZ_BACK, CMD_WIZ_SAVE, CMD_WIZ_CANCEL,
     CMD_CLOSE_ERROR, CMD_COPY_ERROR, CMD_CLOSE_INFO,
+    CMD_TUTORIAL = 200, CMD_TUTORIAL_CLOSE, CMD_TUTORIAL_TOPIC,
+    CMD_NPCAP_DOWNLOAD = 220, CMD_NPCAP_BACKUP,
     CMD_DIAG_ITEM_BASE = 300, CMD_ROLE_SENDER = 400, CMD_ROLE_RECEIVER,
     CMD_PROTO_ETHER, CMD_PROTO_UDP,
     // 网卡行用 CMD_WIZ_ADAPTER+i；旧值 119 与 CMD_CLOSE_ERROR/COPY/CLOSE_INFO
     // 连续，第 2/3/4 行会被这些 case 吞掉。移到独立区段避免 ID 冲突。
     CMD_LOG_SCROLL = 405,   // 日志横向滚动条（拖动）
+    CMD_HZBOX = 458, CMD_AUTHOR, CMD_PHONE_DXJP = 460, CMD_PHONE_OBS, CMD_PHONE_STANDARD,
     CMD_WIZ_ADAPTER = 500
 };
 
 static FieldDef g_fields[] = {
     {F_ROLE, L"角色", L"", 0, 0},
     {F_PROTOCOL, L"协议", L"", 0, 0},
-    {F_ADAPTER, L"网卡 GUID", L"", 0, 0},
-    {F_TARGET_IP, L"目标 IP", L"", 0, 0},
+    {F_ADAPTER, L"网卡 GUID", L"可空", 0, 0},
+    {F_TARGET_IP, L"目标 IPv4", L"", 0, 0},
     {F_TARGET_MAC, L"目标 MAC", L"", 0, 0},
     {F_SENDER_PORT, L"端口", L"1-65535", 1, 65535},
     // 范围与 sender.cpp kCropMin/kCropMax、kFpsMax、kMaxPayloadMin/kMaxPayloadMax 及界面设计文档一致；
@@ -111,16 +117,38 @@ static FieldDef g_fields[] = {
     {F_CROP, L"裁剪宽度", L"16-4096", 16, 4096},
     {F_FPS, L"帧率", L"0-1000", 0, 1000},
     {F_QUALITY, L"质量", L"1-100", 1, 100},
-    {F_PAYLOAD, L"最大分片", L"64-9000", 64, 9000},
+    {F_PAYLOAD, L"分片大小", L"64-9000", 64, 9000},
     {F_UDP_RAW, L"UDP 原始模式", L"0/1", 0, 1},
     {F_LISTEN_PORT, L"监听端口", L"1-65535", 1, 65535},
     {F_FWD_IP, L"UDP 转发 IP", L"可空", 0, 0},
     {F_FWD_PORT, L"转发端口", L"0-65535", 0, 65535},
 };
 
+enum class PhoneMode { Standard, Dxjp, Obs };
+
+static PhoneMode phoneModeFromConfig(const ConfigData& cfg) {
+    if (!cfg.isSender() || cfg.senderProtocol != "udp") return PhoneMode::Standard;
+    if (cfg.udpDxjp) return PhoneMode::Dxjp;
+    if (cfg.udpRaw == 1 && cfg.udpRawChunked) return PhoneMode::Obs;
+    return PhoneMode::Standard;
+}
+
+static const wchar_t* phoneModeLabel(PhoneMode mode) {
+    return mode == PhoneMode::Dxjp ? L"专用 UDP（DXJP）" : L"OBS UDP";
+}
+
+static constexpr int kPhoneFields[] = {F_TARGET_IP, F_SENDER_PORT, F_CROP, F_QUALITY, F_FPS};
+
 // ---------- 应用状态 ----------
 struct App {
     HWND hwnd = nullptr;
+    HANDLE hzboxProcess = nullptr;
+    DWORD hzboxPid = 0;
+    bool hzboxClosePending = false;
+    HWND edit = nullptr;
+    HFONT editFont = nullptr;
+    HBRUSH editBrush = nullptr;
+    bool editLayoutDirty = false;
     ComPtr<ID2D1Factory> factory;
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<IDWriteFactory> dwrite;
@@ -128,6 +156,7 @@ struct App {
     ComPtr<ID2D1SolidColorBrush> brush;
 
     int tab = 0;
+    PhoneMode phoneMode = PhoneMode::Standard;
     int w = 1280, h = 800;
     float sx = 1, sy = 1;
     float fontScale = 1;  // 与字体一致，供 lineText 计算行高，DPI 缩放时不裁字
@@ -140,6 +169,7 @@ struct App {
     int wizardStep = 0;        // 0=不显示，1..3=步骤
     bool wizardActive = false;
     std::wstring wizardMsg;
+    std::vector<AdapterInfo> wizardAdapters;
 
     IniStore ini;
     ConfigData cfg;
@@ -156,6 +186,7 @@ struct App {
     AppError lastError;
     bool errorModal = false;       // 应用内暗色错误弹窗；不阻塞引擎
     bool infoModal = false;        // 应用内暗色说明弹窗（关于）
+    int tutorialTopic = -1;
     std::wstring infoTitle;
     std::wstring infoBody;
     std::wstring notice;           // 状态栏临时反馈（保存/复制）
@@ -168,8 +199,14 @@ struct App {
     static App& instance() { static App a; return a; }
 };
 
+static void finishEdit(App& a) {
+    a.focus = -1;
+    if (a.edit && ::IsWindowVisible(a.edit)) ::ShowWindow(a.edit, SW_HIDE);
+}
+
 static void showError(App& a, const AppError& e) {
     if (e.ok()) return;
+    finishEdit(a);
     a.lastError = e;
     a.errorModal = true;
     guiLog(L"错误 " + e.text());
@@ -178,6 +215,7 @@ static void showError(App& a, const AppError& e) {
 }
 
 static void showInfo(App& a, const std::wstring& title, const std::wstring& body) {
+    finishEdit(a);
     a.infoTitle = title;
     a.infoBody = body;
     a.infoModal = true;
@@ -202,6 +240,14 @@ static void recreateFonts(App& a) {
     };
     mk(a.fTitle, 20); mk(a.fHead, 16); mk(a.fBody, 14);
     mk(a.fSmall, 12); mk(a.fMono, 12);
+    HFONT font = ::CreateFontW(-std::max(1, static_cast<int>(std::lround(12 * s))),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    if (font) {
+        if (a.edit) ::SendMessageW(a.edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        if (a.editFont) ::DeleteObject(a.editFont);
+        a.editFont = font;
+    }
     // fMono 只用于日志：禁止自动换行，避免长行在固定行高内折行叠字。
     if (a.fMono) a.fMono->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 }
@@ -299,11 +345,49 @@ static void inputBox(App& a, const D2D_RECT_F& r, int id, const std::wstring& la
     }
     box(a.rt.Get(), a.brush.Get(), r, C_INPUT, 4);
     outline(a.rt.Get(), a.brush.Get(), r, invalid ? C_DANGER : C_BORDER);
-    std::wstring v = a.text.count(id) ? a.text[id] : L"";
-    drawText(a.rt.Get(), a.fSmall.Get(), a.brush.Get(), v,
-             RR(r.left + 8, r.top, r.right - r.left - 12, r.bottom - r.top),
-             invalid ? C_DANGER_TEXT : C_TEXT);
+    if (a.focus != id) {
+        std::wstring v = a.text.count(id) ? a.text[id] : L"";
+        drawText(a.rt.Get(), a.fSmall.Get(), a.brush.Get(), v,
+                 RR(r.left + 8, r.top, r.right - r.left - 12, r.bottom - r.top),
+                 invalid ? C_DANGER_TEXT : C_TEXT);
+    }
     (void)label;
+}
+
+static void positionEdit(App& a, const D2D_RECT_F& field) {
+    const int height = std::max(1, static_cast<int>(std::ceil(21 * a.fontScale)));
+    ::SetWindowPos(a.edit, nullptr, static_cast<int>(field.left + 7 * a.sx),
+        static_cast<int>((field.top + field.bottom - height) / 2),
+        static_cast<int>(field.right - field.left - 14 * a.sx), height,
+        SWP_NOACTIVATE | SWP_NOZORDER);
+}
+
+static void beginEdit(App& a, const Region& field) {
+    if (!a.edit) {
+        if (!a.editBrush) a.editBrush = ::CreateSolidBrush(RGB(0x12, 0x1A, 0x24));
+        if (!a.editBrush) {
+            AppError err{L"无法打开配置输入框", L"系统未能创建暗色输入框背景。",
+                         L"关闭不用的窗口后重试，或重启 LanStream。", L"", L"EDIT_BRUSH"};
+            showError(a, err);
+            return;
+        }
+        a.edit = ::CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL,
+            0, 0, 0, 0, a.hwnd, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+        if (!a.edit) {
+            showError(a, makeWin32Error(L"打开配置输入框", ::GetLastError(), L"重启 LanStream 后重试。"));
+            return;
+        }
+        ::SendMessageW(a.edit, WM_SETFONT, reinterpret_cast<WPARAM>(a.editFont), FALSE);
+        ::SendMessageW(a.edit, EM_SETLIMITTEXT, 1024, 0);
+        ::SendMessageW(a.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+    }
+    a.focus = field.id - 1000;
+    ::SetWindowTextW(a.edit, a.text[a.focus].c_str());
+    positionEdit(a, field.r);
+    a.editLayoutDirty = false;
+    ::ShowWindow(a.edit, SW_SHOW);
+    ::SetFocus(a.edit);
+    ::SendMessageW(a.edit, EM_SETSEL, 0, -1);
 }
 
 static void card(App& a, const D2D_RECT_F& r, const std::wstring& title) {
@@ -317,15 +401,13 @@ static void card(App& a, const D2D_RECT_F& r, const std::wstring& title) {
 
 // ---------- 字段校验 ----------
 static bool fieldValid(const FieldDef& f, const std::wstring& v) {
-    // 转发 IP 可留空（表示不转发）；其余字段非空才校验。
-    if (v.empty()) return f.id == F_FWD_IP || f.id == F_FWD_PORT;
+    if (v.empty()) return f.id == F_ADAPTER || f.id == F_TARGET_IP || f.id == F_TARGET_MAC ||
+                          f.id == F_FWD_IP || f.id == F_FWD_PORT;
     if (f.min == 0 && f.max == 0) {
         if (f.id == F_ROLE) return v == L"sender" || v == L"receiver";
-        if (f.id == F_PROTOCOL) return v == L"ether" || v == L"udp";
+        if (f.id == F_PROTOCOL) return v == L"ether" || v == L"udp" || v == L"auto";
         if (f.id == F_UDP_RAW) return v == L"0" || v == L"1";
-        // 转发 IP 可留空（表示不转发）；目标 IP 必填。
-        if (f.id == F_FWD_IP) return v.empty() || isValidIpv4(wideToUtf8(v));
-        if (f.id == F_TARGET_IP) return isValidIpv4(wideToUtf8(v));
+        if (f.id == F_FWD_IP || f.id == F_TARGET_IP) return isValidIpv4(wideToUtf8(v));
         if (f.id == F_TARGET_MAC) return isValidMac(wideToUtf8(v));
         return true;
     }
@@ -334,6 +416,7 @@ static bool fieldValid(const FieldDef& f, const std::wstring& v) {
 }
 
 static void syncTextFromConfig(App& a) {
+    a.phoneMode = phoneModeFromConfig(a.cfg);
     auto put = [&](int id, const std::string& v) { a.text[id] = utf8ToWide(v); };
     put(F_ROLE, a.cfg.role);
     put(F_PROTOCOL, a.cfg.activeProtocol());
@@ -358,13 +441,33 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
             err.what = L"配置值不合法";
             err.why = L"字段「" + std::wstring(f.label) + L"」当前值「" + v +
                       L"」不在允许范围内。";
-            err.next = L"改为 " + std::wstring(f.unit && f.unit[0] ? f.unit : L"有效值") +
-                       L" 后重试。字段位置：" + guiConfigPath() + L" / " + std::wstring(f.label);
+            switch (f.id) {
+            case F_ROLE: err.next = L"发送端填 sender，接收端填 receiver。"; break;
+            case F_PROTOCOL: err.next = L"普通网络填 udp，网线直连可填 ether，接收双路填 auto。"; break;
+            case F_TARGET_MAC: err.next = L"填接收电脑的 MAC，例如 00:11:22:33:44:55。"; break;
+            case F_TARGET_IP:
+            case F_FWD_IP: err.next = L"填目标电脑的 IPv4，例如 192.168.1.20。"; break;
+            default: err.next = L"请填写界面标出的范围 " + std::wstring(f.unit) + L"。"; break;
+            }
             err.detail = L"字段=" + std::wstring(f.label) + L" 当前值=" + v +
                          L" 范围=" + (f.unit ? std::wstring(f.unit) : L"见界面提示");
             err.code = L"CONFIG_INVALID_" + std::to_wstring(f.id);
             return false;
         }
+    }
+    const auto& role = a.text[F_ROLE];
+    const auto& protocol = a.text[F_PROTOCOL];
+    if (role == L"sender" && protocol == L"auto") {
+        err = {L"发射端需要指定连接方式", L"双路自动接收仅适用于接收端。",
+               L"普通网络选 udp，网线直连可选 ether。", L"协议=auto", L"CFG_SENDER_PROTOCOL"};
+        return false;
+    }
+    if (role == L"sender" && a.text[F_TARGET_IP].empty() &&
+        (protocol == L"udp" || a.text[F_TARGET_MAC].empty())) {
+        err = {L"缺少接收电脑的地址", L"发射端还不知道要把画面发给哪台电脑。",
+               protocol == L"udp" ? L"填写接收电脑的 IPv4。" : L"填写接收电脑的 MAC，或填写同网段的 IPv4。",
+               L"", L"CFG_TARGET_REQUIRED"};
+        return false;
     }
     // 转发关闭时端口为 0 是合法值；填了转发 IP 就必须填 1-65535 端口。
     {
@@ -381,8 +484,12 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
     }
     out = a.cfg;
     out.role = wideToUtf8(a.text[F_ROLE]);
-    out.senderProtocol = wideToUtf8(a.text[F_PROTOCOL]);
-    out.receiverProtocol = wideToUtf8(a.text[F_PROTOCOL]);
+    if (out.isSender()) out.senderProtocol = wideToUtf8(protocol);
+    else out.receiverProtocol = wideToUtf8(protocol);
+    if (out.isSender() && protocol != L"udp") {
+        out.udpDxjp = false;
+        out.udpRawChunked = false;
+    }
     out.adapterGuid = wideToUtf8(a.text[F_ADAPTER]);
     out.targetIp = wideToUtf8(a.text[F_TARGET_IP]);
     out.targetMac = wideToUtf8(a.text[F_TARGET_MAC]);
@@ -404,7 +511,7 @@ static void drawTopBar(App& a) {
     D2D1_RECT_F top = scaled(a, 0, 0, 1280, 48);
     box(rt, a.brush.Get(), top, C_SURFACE, 0);
     lineText(a, a.fTitle.Get(), L"LanStream", 20, 6, C_TEXT);
-    lineText(a, a.fSmall.Get(), L"局域网高帧率视频传输 · 桌面端", 160, 12, C_TEXT2);
+    lineText(a, a.fSmall.Get(), L"局域网高帧率视频传输", 160, 12, C_TEXT2);
     // 向导期间角色尚未落定（或未确定），用中性的“配置中”代替角色徽标，
     // 避免与向导当前选中的角色冲突。保存后 wizardActive=false，恢复真实角色。
     bool pending = a.wizardActive;
@@ -414,16 +521,17 @@ static void drawTopBar(App& a) {
     D2D_RECT_F br = scaled(a, 1080, 10, 84, 28);
     box(rt, a.brush.Get(), br, badgeBg, 6);
     drawText(rt, a.fSmall.Get(), a.brush.Get(), badge, br, badgeFg, DWRITE_TEXT_ALIGNMENT_CENTER);
+    button(a, scaled(a, 1176, 8, 84, 32), L"教程", CMD_TUTORIAL, C_SURFACE2);
 }
 
 static void drawTabs(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     box(rt, a.brush.Get(), scaled(a, 0, 48, 1280, 44), C_SURFACE, 0);
     struct T { const wchar_t* name; int id; };
-    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"设置", CMD_TAB_SET}};
-    for (int i = 0; i < 3; ++i) {
+    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"HzBox", CMD_HZBOX}, {L"设置", CMD_TAB_SET}};
+    for (int i = 0; i < 4; ++i) {
         D2D_RECT_F r = scaled(a, 20 + i * 110, 52, 100, 36);
-        bool sel = a.tab == i;
+        bool sel = (i == 0 && a.tab == 0) || (i == 1 && a.tab == 1) || (i == 2 && a.hzboxProcess && !a.hzboxClosePending) || (i == 3 && a.tab == 2);
         button(a, r, tabs[i].name, tabs[i].id, sel ? C_PRIMARY : C_SURFACE2, true, sel);
     }
 }
@@ -472,7 +580,12 @@ static void drawStatusBar(App& a) {
         std::to_wstring(a.cfg.isSender() ? a.cfg.port : a.cfg.listenPort);
     if (a.engine.pid()) info += L"  ·  PID=" + std::to_wstring(a.engine.pid());
     if (a.exitCodeKnown) info += L"  ·  退出码=" + std::to_wstring(a.lastExitCode);
-    lineText(a, a.fSmall.Get(), info, 20, 766, C_TEXT2);
+    drawText(rt, a.fSmall.Get(), a.brush.Get(), info, scaled(a, 20, 760, 930, 30), C_TEXT2,
+             DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    D2D_RECT_F link = scaled(a, 970, 760, 290, 30);
+    reg(a, link, CMD_AUTHOR, Kind::Button);
+    drawText(rt, a.fSmall.Get(), a.brush.Get(), L"https://github.com/yezijinn", link,
+             C_PRIMARY_TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 static void drawRunPage(App& a) {
@@ -481,6 +594,7 @@ static void drawRunPage(App& a) {
     D2D_RECT_F hdr = scaled(a, 20, 104, 1240, 68);
     card(a, hdr, L"");
     std::wstring proto = a.cfg.activeProtocol() == "udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
+    if (a.phoneMode != PhoneMode::Standard) proto = phoneModeLabel(a.phoneMode);
     std::wstring role = a.cfg.isSender() ? L"发送端" : L"接收端";
     std::wstring peer = a.cfg.isSender()
         ? (a.cfg.activeProtocol() == "udp" ? L"目标 " + utf8ToWide(a.cfg.targetIp)
@@ -499,50 +613,62 @@ static void drawRunPage(App& a) {
     //   左列 连接信息 20,184,616,124 / 运行统计 20,316,616,124 / 开始-停止 20,448,616,40
     //   右列 接收端预览 644,184,616,280（主预览位，高度足以看清 640×640 画面）
     //   底部 引擎日志 20,496,1240,232（全宽，状态栏之上）
-    D2D_RECT_F conn = scaled(a, 20, 184, 616, 124);
+    D2D_RECT_F conn = scaled(a, 20, 184, 616, 130);
     card(a, conn, L"连接信息");
     std::wstring mode = a.cfg.activeProtocol() == "udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
     auto line = [&](int y, const std::wstring& k, const std::wstring& v) {
         lineText(a, a.fSmall.Get(), k, 38, static_cast<float>(y), C_TEXT2);
         lineText(a, a.fBody.Get(), v, 170, static_cast<float>(y), C_TEXT);
     };
-    line(216, L"连接方式", mode);
-    line(240, L"网卡", utf8ToWide(a.cfg.adapterGuid.empty() ? std::string("自动选择") : a.cfg.adapterGuid));
-    line(264, a.cfg.isSender() ? L"目标" : L"监听",
+    if (a.phoneMode != PhoneMode::Standard) {
+        mode = phoneModeLabel(a.phoneMode);
+        line(216, L"连接方式", mode);
+        line(240, L"目标", a.text[F_TARGET_IP] + L":" + a.text[F_SENDER_PORT]);
+        line(264, L"自动分包", a.phoneMode == PhoneMode::Dxjp
+             ? L"48 字节帧头 + 最多 1200 字节 JPEG"
+             : L"每包 1024 字节，末包补零");
+    } else {
+        line(216, L"连接方式", mode);
+        line(240, L"网卡", utf8ToWide(a.cfg.adapterGuid.empty() ? std::string("自动选择") : a.cfg.adapterGuid));
+        line(264, a.cfg.isSender() ? L"目标" : L"监听",
          a.cfg.isSender() ? (a.cfg.activeProtocol() == "udp" ? utf8ToWide(a.cfg.targetIp) : utf8ToWide(a.cfg.targetMac))
                           : std::to_wstring(a.cfg.listenPort));
-    line(288, L"分片", std::to_wstring(a.cfg.maxPayload) + L" 字节");
+        line(288, L"分片", std::to_wstring(a.cfg.maxPayload) + L" 字节");
+    }
 
-    D2D_RECT_F stats = scaled(a, 20, 316, 616, 124);
+    D2D_RECT_F stats = scaled(a, 20, 322, 616, 118);
     card(a, stats, L"运行统计");
     double fps = a.engine.fps();
     std::wstring fpsText = fps >= 0 ? std::to_wstring(static_cast<int>(fps)) : L"—";
-    lineText(a, a.fSmall.Get(), L"FPS", 38, 348, C_TEXT2);
-    lineText(a, a.fBody.Get(), fpsText, 80, 348, C_DANGER_TEXT);
-    lineText(a, a.fSmall.Get(), L"状态", 220, 348, C_TEXT2);
-    lineText(a, a.fBody.Get(), run ? L"运行中" : L"已停止", 264, 348, C_TEXT);
-    lineText(a, a.fSmall.Get(), L"运行时长", 400, 348, C_TEXT2);
+    lineText(a, a.fSmall.Get(), L"FPS", 38, 354, C_TEXT2);
+    lineText(a, a.fBody.Get(), fpsText, 80, 354, C_DANGER_TEXT);
+    lineText(a, a.fSmall.Get(), L"状态", 220, 354, C_TEXT2);
+    lineText(a, a.fBody.Get(), run ? L"运行中" : L"已停止", 264, 354, C_TEXT);
+    lineText(a, a.fSmall.Get(), L"运行时长", 400, 354, C_TEXT2);
     unsigned long long sec = a.engine.runSeconds();
     wchar_t tt[64]{};
     swprintf_s(tt, L"%llu:%02llu:%02llu", sec / 3600, (sec / 60) % 60, sec % 60);
-    lineText(a, a.fBody.Get(), tt, 480, 348, C_TEXT);
-    // 提示放在统计卡片内的下半部，不额外占一行。
+    lineText(a, a.fBody.Get(), tt, 480, 354, C_TEXT);
+    lineText(a, a.fSmall.Get(), a.phoneMode == PhoneMode::Standard
+                 ? L"推荐 UDP：2.5G 巨型帧用 8000，普通网络用 1200 字节。"
+                 : L"手机 APP 选同名输入源，先启动模型推理。",
+             38, 382, C_PRIMARY_TEXT);
     if (a.engine.lowFps()) {
         lineText(a, a.fSmall.Get(),
                  L"FPS 偏低：源端静止。下一步：移动窗口/播放视频后自动恢复。",
-                 38, 404, C_WARNING);
-    } else {
-        lineText(a, a.fSmall.Get(), L"解析引擎日志的 [统计] 行获取 FPS；无数据时显示“—”。",
-                 38, 404, C_TEXT2);
+                 38, 410, C_WARNING);
+    } else if (a.phoneMode == PhoneMode::Standard) {
+        lineText(a, a.fSmall.Get(), L"需要按 MAC 发帧时选 ETHER 网线直连，需 Npcap 和管理员权限。",
+                 38, 410, C_TEXT2);
     }
 
-    D2D_RECT_F startBtn = scaled(a, 20, 448, 616, 48);
+    D2D_RECT_F startBtn = scaled(a, 20, 448, 616, 40);
     button(a, startBtn, run ? L"停止" : L"开始", CMD_START, run ? C_DANGER : C_PRIMARY);
 
     // 右列主预览位：与连接信息同高起步，高 280 逻辑像素，足以看清 640×640 画面。
     // 发送端显示“预览在接收端”空状态；接收端实时绘制共享内存画面。
     D2D_RECT_F pv = scaled(a, 644, 184, 616, 280);
-    card(a, pv, L"接收端预览");
+    card(a, pv, a.cfg.isSender() ? L"发射模式" : L"接收端预览");
     if (!a.cfg.isSender()) {
         a.preview.tick(rt, a.factory.Get());
         if (a.preview.bitmap() && a.preview.width() > 0) {
@@ -564,9 +690,27 @@ static void drawRunPage(App& a) {
                      pv.left / a.sx + 18, pv.bottom / a.sy - 22, C_TEXT2);
         }
     } else {
-        lineText(a, a.fHead.Get(), L"预览在接收端", pv.left / a.sx + 34, pv.top / a.sy + 40, C_TEXT2);
-        lineText(a, a.fSmall.Get(), L"发送端不显示本机画面，请在接收端查看。",
-                 pv.left / a.sx + 34, pv.top / a.sy + 66, C_TEXT2);
+        button(a, scaled(a, 662, 226, 164, 34), L"电脑 / 常规", CMD_PHONE_STANDARD,
+               a.phoneMode == PhoneMode::Standard ? C_PRIMARY : C_SURFACE2, !run);
+        button(a, scaled(a, 834, 226, 196, 34), L"专用 UDP（DXJP）", CMD_PHONE_DXJP,
+               a.phoneMode == PhoneMode::Dxjp ? C_PRIMARY : C_SURFACE2, !run);
+        button(a, scaled(a, 1038, 226, 204, 34), L"OBS UDP", CMD_PHONE_OBS,
+               a.phoneMode == PhoneMode::Obs ? C_PRIMARY : C_SURFACE2, !run);
+        if (a.phoneMode != PhoneMode::Standard) {
+            const wchar_t* labels[] = {L"手机 IPv4", L"端口", L"正方形尺寸", L"JPEG 画质", L"帧率"};
+            for (int i = 0; i < 5; ++i) {
+                const float y = 270.0f + i * 36.0f;
+                lineText(a, a.fSmall.Get(), labels[i], 662, y + 5, C_TEXT);
+                if (run) {
+                    lineText(a, a.fSmall.Get(), a.text[kPhoneFields[i]], 830, y + 5, C_TEXT);
+                } else {
+                    inputBox(a, scaled(a, 822.0f, y, 410.0f, 30.0f), kPhoneFields[i], labels[i]);
+                }
+            }
+        } else {
+            lineText(a, a.fSmall.Get(), L"电脑链路请在设置页配置。发给手机时，在此选 APP 使用的模式。",
+                     662, 278, C_TEXT2);
+        }
     }
 
     // 引擎日志：整个内容区底部，横向占满，状态栏之上（高 232，可显示 11 行）。
@@ -575,15 +719,15 @@ static void drawRunPage(App& a) {
     // 标题最后画，避免日志正文背景覆盖标题上沿（960×640 下曾出现上半截被裁）。
     card(a, log, L"");
     // 日志正文使用更深的独立背景，与卡片标题拉开层次（仅着色，不改布局）。
-    box(rt, a.brush.Get(), D2D1::RectF(log.left + 8 * a.sx, log.top + 28 * a.sy,
+    box(rt, a.brush.Get(), D2D1::RectF(log.left + 8 * a.sx, log.top + 40 * a.sy,
                                       log.right - 8 * a.sx, log.bottom - 4 * a.sy), C_LOG_BG, 4);
     const float lineH = 18.0f * a.sy;
     const float textLeft = log.left + 16 * a.sx;
     const float textRight = log.right - 30 * a.sx;
     const float availW = textRight - textLeft;
-    float ty = log.top + 34 * a.sy;
+    float ty = log.top + 44 * a.sy;
     // 裁剪到日志文本区：横向滚动时文字不会溢出卡片边缘。
-    D2D_RECT_F clipRect = D2D1::RectF(textLeft, log.top + 30 * a.sy,
+    D2D_RECT_F clipRect = D2D1::RectF(textLeft, log.top + 40 * a.sy,
                                       textRight, log.bottom - 16 * a.sy);
     rt->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
     const auto& lines = a.engine.logLines();
@@ -639,11 +783,11 @@ static void drawRunPage(App& a) {
         a.logThumbW = availW;
     }
     // 日志按钮：单行置于日志卡片右下角，位于状态栏之上。
-    button(a, scaled(a, 790, 680, 92, 32), L"清空", CMD_CLEAR_LOG, C_SURFACE2);
-    button(a, scaled(a, 880, 680, 92, 32), L"完整日志", CMD_OPEN_LOGFILE, C_SURFACE2);
-    button(a, scaled(a, 970, 680, 92, 32), L"复制", CMD_COPY_LOG, C_SURFACE2);
-    button(a, scaled(a, 1060, 680, 92, 32), L"刷新", CMD_REFRESH_LOG, C_SURFACE2);
-    button(a, scaled(a, 1150, 680, 92, 32), L"目录", CMD_OPEN_LOGDIR, C_SURFACE2);
+    button(a, scaled(a, 760, 680, 90, 32), L"清空", CMD_CLEAR_LOG, C_SURFACE2);
+    button(a, scaled(a, 858, 680, 90, 32), L"完整日志", CMD_OPEN_LOGFILE, C_SURFACE2);
+    button(a, scaled(a, 956, 680, 90, 32), L"复制", CMD_COPY_LOG, C_SURFACE2);
+    button(a, scaled(a, 1054, 680, 90, 32), L"刷新", CMD_REFRESH_LOG, C_SURFACE2);
+    button(a, scaled(a, 1152, 680, 90, 32), L"目录", CMD_OPEN_LOGDIR, C_SURFACE2);
 }
 
 static void drawDiagPage(App& a) {
@@ -741,12 +885,12 @@ static void drawWizard(App& a) {
     box(rt, a.brush.Get(), overlay, D2D1::ColorF(C_CANVAS.r, C_CANVAS.g, C_CANVAS.b, 0.96f), 0);
     D2D_RECT_F dlg = scaled(a, 180, 96, 920, 600);
     card(a, dlg, L"");
-    lineText(a, a.fTitle.Get(), L"首次启动向导", (dlg.left + 32) / a.sx, (dlg.top + 24) / a.sy, C_TEXT);
-    std::wstring step = L"第 " + std::to_wstring(a.wizardStep) + L" / 3 步";
+    lineText(a, a.fTitle.Get(), L"首次启动向导", 212, 120, C_TEXT);
+    std::wstring step = L"第 " + std::to_wstring(a.wizardStep) + L" / 4 步";
     drawText(rt, a.fBody.Get(), a.brush.Get(), step,
-             D2D1::RectF(dlg.right - 160, dlg.top + 20, dlg.right - 32, dlg.top + 56),
+             scaled(a, 940, 116, 128, 36),
              C_PRIMARY_TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING);
-    for (int i = 1; i <= 3; ++i) {
+    for (int i = 1; i <= 4; ++i) {
         D2D_RECT_F dot = scaled(a, 220 + i * 36, 148, 12, 12);
         box(rt, a.brush.Get(), dot, i <= a.wizardStep ? C_PRIMARY : C_BORDER, 6);
     }
@@ -755,7 +899,7 @@ static void drawWizard(App& a) {
         bool sender = wizardIsSender(a);
         D2D_RECT_F s = scaled(a, 260, 206, 360, 150);
         D2D_RECT_F r = scaled(a, 660, 206, 360, 150);
-        lineText(a, a.fHead.Get(), L"1. 选择这台电脑的角色", (dlg.left + 32) / a.sx, (dlg.top + 84) / a.sy, C_TEXT);
+        lineText(a, a.fHead.Get(), L"1. 这台电脑负责发送还是接收？", 212, 180, C_TEXT);
         button(a, s, L"发送端（采集画面并发送）", CMD_ROLE_SENDER,
                sender ? C_SELECT : C_SURFACE2, true, sender, a.fBody.Get());
         selectionOutline(a, s, sender, C_PRIMARY_TEXT);
@@ -764,10 +908,10 @@ static void drawWizard(App& a) {
         selectionOutline(a, r, !sender, C_PRIMARY_TEXT);
         lineText(a, a.fSmall.Get(), L"当前选择：" + std::wstring(sender ? L"发送端" : L"接收端") +
                  L"（两台电脑必须一个发送、一个接收）",
-                 (dlg.left + 32) / a.sx, (dlg.top + 372) / a.sy, C_PRIMARY_TEXT);
-        lineText(a, a.fSmall.Get(), L"下一步：选择连接方式", (dlg.left + 32) / a.sx, (dlg.top + 402) / a.sy, C_TEXT2);
+                 212, 468, C_PRIMARY_TEXT);
+        lineText(a, a.fSmall.Get(), L"下一步：选择连接方式", 212, 498, C_TEXT2);
     } else if (a.wizardStep == 2) {
-        lineText(a, a.fHead.Get(), L"2. 选择连接方式与网卡", (dlg.left + 32) / a.sx, (dlg.top + 84) / a.sy, C_TEXT);
+        lineText(a, a.fHead.Get(), L"2. 选择连接方式和使用的网卡", 212, 180, C_TEXT);
         // 标题在 dlg.top+84=180，协议按钮下移到 222，避免与标题/步骤点重叠。
         bool ether = a.text[W_PROTOCOL] != L"udp";
         D2D_RECT_F e = scaled(a, 220, 222, 320, 44);
@@ -775,19 +919,21 @@ static void drawWizard(App& a) {
         button(a, e, L"ETHER 网线直连", CMD_PROTO_ETHER,
                ether ? C_SELECT : C_SURFACE2, true, ether, a.fBody.Get());
         selectionOutline(a, e, ether, C_PRIMARY_TEXT);
-        button(a, u, L"UDP WiFi/路由器", CMD_PROTO_UDP,
+        button(a, u, L"UDP（推荐，有线 / Wi-Fi）", CMD_PROTO_UDP,
                !ether ? C_SELECT : C_SURFACE2, true, !ether, a.fBody.Get());
         selectionOutline(a, u, !ether, C_PRIMARY_TEXT);
-        lineText(a, a.fSmall.Get(), L"选择网卡（最多 4 行，点击后 GUID 自动填入下方）",
+        lineText(a, a.fSmall.Get(), ether ? L"网线直连：两台电脑都要安装 Npcap。请选择插着网线的网卡。"
+                                          : L"推荐 UDP：两台设备连接同一路由器。请选择正在联网的网卡。",
                  220, 276, C_TEXT2);
-        auto adapters = listSystemAdapters();
+        const auto& adapters = a.wizardAdapters;
         const std::wstring selGuid = a.text[W_ADAPTER];
         float y = 298;  // 行高 40、间距 6；后续行 y=344/390/436。
         for (size_t i = 0; i < adapters.size() && i < 4; ++i) {
             const AdapterInfo& ad = adapters[i];
             D2D_RECT_F row = scaled(a, 220, static_cast<int>(y), 760, 40);
             std::wstring label = ad.name + L"  |  " + (ad.wifi ? L"Wi-Fi" : L"有线") +
-                                 L"  |  " + std::to_wstring(ad.speed / 1000000ULL) + L"Mbps  |  " + ad.ip;
+                                 L"  |  " + std::to_wstring(ad.speed / 1000000ULL) + L" Mbps  |  " +
+                                 (ether ? ad.mac : ad.ip);
             bool sel = selGuid == ad.guid;
             button(a, row, label, CMD_WIZ_ADAPTER + static_cast<int>(i),
                    sel ? C_PRIMARY : C_SURFACE2, true, sel, a.fSmall.Get());
@@ -801,25 +947,38 @@ static void drawWizard(App& a) {
         // 4 行时 y=482，输入区 494 起，仍不会碰到底部 588 的按钮。
         const int inputY = static_cast<int>(y) + 12;
         if (wizardIsSender(a)) {
-            lineText(a, a.fSmall.Get(), L"对端 IP", 220, static_cast<float>(inputY + 6), C_TEXT2);
-            inputBox(a, scaled(a, 320, inputY, 300, 32), W_PEER_IP, L"对端 IP");
-            lineText(a, a.fSmall.Get(), L"对端 MAC", 640, static_cast<float>(inputY + 6), C_TEXT2);
-            inputBox(a, scaled(a, 740, inputY, 240, 32), W_PEER_MAC, L"对端 MAC");
+            lineText(a, a.fSmall.Get(), ether ? L"接收端 MAC" : L"接收端 IPv4",
+                     220, static_cast<float>(inputY + 6), C_TEXT2);
+            inputBox(a, scaled(a, 340, inputY, 280, 32), ether ? W_PEER_MAC : W_PEER_IP, L"接收地址", !a.wizardMsg.empty() && (ether ? !isValidMac(wideToUtf8(a.text[W_PEER_MAC])) : !isValidIpv4(wideToUtf8(a.text[W_PEER_IP]))));
         } else {
             lineText(a, a.fSmall.Get(), L"监听端口", 220, static_cast<float>(inputY + 6), C_TEXT2);
-            inputBox(a, scaled(a, 320, inputY, 200, 32), W_LISTEN, L"监听端口");
+            int port = 0;
+            inputBox(a, scaled(a, 320, inputY, 200, 32), W_LISTEN, L"监听端口", !a.wizardMsg.empty() && !parseInt(wideToUtf8(a.text[W_LISTEN]), 1, 65535, port));
         }
         lineText(a, a.fSmall.Get(), L"网卡 GUID（自动推荐，可手改）", 220,
                  static_cast<float>(inputY + 42), C_TEXT2);
         inputBox(a, scaled(a, 440, inputY + 36, 540, 32), W_ADAPTER, L"网卡 GUID");
     } else if (a.wizardStep == 3) {
+        lineText(a, a.fHead.Get(), L"3. 设置画面和传输参数", 212, 180, C_TEXT);
+        const int ids[] = {F_SENDER_PORT, F_CROP, F_FPS, F_QUALITY, F_PAYLOAD};
+        const wchar_t* labels[] = {L"发送端口（和接收端一致）", L"画面尺寸（双方一致）", L"每秒帧数（0 为不限）", L"画质（1–100）", L"分片大小（普通网络填 1200）"};
+        for (int i=0; i<5; ++i) {
+            if (!wizardIsSender(a) && i != 1) continue;
+            int y=220+i*54;
+            lineText(a, a.fSmall.Get(), labels[i], 220, static_cast<float>(y+7), C_TEXT);
+            const FieldDef& f=g_fields[ids[i]-1];
+            inputBox(a, scaled(a, 560, y, 200, 34), ids[i], labels[i], !a.wizardMsg.empty() && !fieldValid(f,a.text[ids[i]]));
+            lineText(a, a.fSmall.Get(), f.unit, 780, static_cast<float>(y+7), C_TEXT2);
+        }
+        lineText(a, a.fSmall.Get(), L"不确定时可保留现有数值；更多高级选项可在设置页修改。", 220, 510, C_TEXT2);
+    } else if (a.wizardStep == 4) {
         // 标题 fHead 在 y=180、高约 20；摘要整体下移，起点 216、每行 36。
-        lineText(a, a.fHead.Get(), L"3. 检查并保存", (dlg.left + 32) / a.sx, (dlg.top + 84) / a.sy, C_TEXT);
+        lineText(a, a.fHead.Get(), L"4. 检查并保存", 212, 180, C_TEXT);
         std::wstring proto = a.text[W_PROTOCOL] == L"udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
         std::wstring role = wizardIsSender(a) ? L"发送端" : L"接收端";
         auto line = [&](int y, const std::wstring& k, const std::wstring& v) {
-            lineText(a, a.fBody.Get(), k, (dlg.left + 40) / a.sx, static_cast<float>(y), C_TEXT2);
-            lineText(a, a.fBody.Get(), v, (dlg.left + 220) / a.sx, static_cast<float>(y), C_TEXT);
+            lineText(a, a.fBody.Get(), k, 220, static_cast<float>(y), C_TEXT2);
+            lineText(a, a.fBody.Get(), v, 400, static_cast<float>(y), C_TEXT);
         };
         line(216, L"角色", role);
         line(252, L"连接方式", proto);
@@ -836,10 +995,10 @@ static void drawWizard(App& a) {
         outline(rt, a.brush.Get(), warn, C_WARNING);
         // 提示拆成两行短句，960 下按 9px 字体也不会挤出卡片右边界。
         lineText(a, a.fSmall.Get(),
-                 L"保存后将保留原有未知键；注释可能丢失。",
+                 L"保存后可在运行页点击“开始”。",
                  236, 428, C_WARNING);
         lineText(a, a.fSmall.Get(),
-                 L"仅“保存并开始”写入 [App] role；“取消”不改角色。",
+                 L"点击“取消”可返回当前配置。",
                  236, 456, C_WARNING);
         if (!a.wizardMsg.empty()) {
             lineText(a, a.fSmall.Get(), a.wizardMsg,
@@ -853,10 +1012,10 @@ static void drawWizard(App& a) {
     // 第 1 步“上一步”是空操作：禁用该按钮（灰色、不可点），不新增控件。
     bool canBack = a.wizardStep > 1;
     button(a, scaled(a, 368, 588, 140, 44), L"上一步", CMD_WIZ_BACK, C_SURFACE2, canBack);
-    if (a.wizardStep < 3) {
+    if (a.wizardStep < 4) {
         button(a, scaled(a, 908, 588, 160, 44), L"下一步", CMD_WIZ_NEXT, C_PRIMARY);
     } else {
-        button(a, scaled(a, 908, 588, 160, 44), L"保存并开始", CMD_WIZ_SAVE, C_PRIMARY);
+        button(a, scaled(a, 908, 588, 160, 44), L"保存配置", CMD_WIZ_SAVE, C_PRIMARY);
     }
 }
 
@@ -867,15 +1026,16 @@ static void drawErrorModal(App& a) {
         D2D1::RectF(0.0f, 0.0f, static_cast<float>(a.w), static_cast<float>(a.h)),
         D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), 0);
     a.regions.clear();
-    D2D_RECT_F m = scaled(a, 240, 60, 800, 700);
+    D2D_RECT_F m = scaled(a, 240, 164, 800, 472);
     card(a, m, L"");
-    lineText(a, a.fTitle.Get(), L"出错了", m.left / a.sx + 24, m.top / a.sy + 20, C_TEXT);
+    lineText(a, a.fTitle.Get(), a.lastError.what, m.left / a.sx + 24, m.top / a.sy + 20, C_TEXT);
     D2D_RECT_F text = D2D1::RectF(m.left + 24 * a.sx, m.top + 64 * a.sy,
                                  m.right - 24 * a.sx, m.bottom - 92 * a.sy);
-    drawText(rt, a.fBody.Get(), a.brush.Get(), a.lastError.text(), text, C_TEXT2,
+    const std::wstring message = a.lastError.why + L"\n\n" + a.lastError.next;
+    drawText(rt, a.fBody.Get(), a.brush.Get(), message, text, C_TEXT,
              DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    button(a, scaled(a, 264, 688, 180, 48), L"复制详情", CMD_COPY_ERROR, C_SURFACE2);
-    button(a, scaled(a, 836, 688, 180, 48), L"知道了", CMD_CLOSE_ERROR, C_PRIMARY);
+    button(a, scaled(a, 264, 564, 180, 48), L"复制详情", CMD_COPY_ERROR, C_SURFACE2);
+    button(a, scaled(a, 836, 564, 180, 48), L"知道了", CMD_CLOSE_ERROR, C_PRIMARY);
 }
 
 static void drawInfoModal(App& a) {
@@ -894,6 +1054,44 @@ static void drawInfoModal(App& a) {
     button(a, scaled(a, 756, 538, 180, 48), L"知道了", CMD_CLOSE_INFO, C_PRIMARY);
 }
 
+struct TutorialTopic {
+    const wchar_t* title;
+    const wchar_t* body;
+};
+
+static constexpr TutorialTopic kTutorial[] = {
+    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「电脑 / 常规」。发给手机时，选择手机 APP 支持的模式。\n\n先用普通 UDP 和 1200 字节分片；确认画面正常后，再按需要调整。"},
+    {L"电脑 / 常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
+    {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n可先试 416、画质 95、30 帧；确认流畅后再提高帧率。两种手机模式都支持时可优先选此模式。"},
+    {L"OBS UDP", L"适合接收端明确支持 OBS UDP 的情况。先在手机 APP 中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\n先试 416、画质 95、30 帧；卡顿时先降低帧率或画质。接收端不支持此协议时无法显示。"},
+    {L"ETHER 直连", L"ETHER 适合两台电脑用网线直接连接。两边都要安装 Npcap，并以管理员身份运行程序。\n\n设置里选择各自接网线的网卡；发送端填写接收电脑网卡的 MAC 地址。先启动接收端，再启动发送端。\n\n普通路由器不会转发这种数据。拿不准时，建议先用普通 UDP。"},
+    {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 1200。"},
+    {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿可降低帧率、画质或尺寸；测帧率时请播放动态画面。"},
+};
+
+static void drawTutorial(App& a) {
+    box(a.rt.Get(), a.brush.Get(),
+        D2D1::RectF(0, 0, static_cast<float>(a.w), static_cast<float>(a.h)),
+        D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), 0);
+    a.regions.clear();
+    card(a, scaled(a, 180, 100, 920, 600), L"教程");
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTutorial)); ++i) {
+        const bool selected = i == a.tutorialTopic;
+        button(a, scaled(a, 208, 164 + 62 * i, 200, 48), kTutorial[i].title,
+               CMD_TUTORIAL_TOPIC + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
+    }
+    const auto& topic = kTutorial[a.tutorialTopic];
+    lineText(a, a.fTitle.Get(), topic.title, 440, 164, C_TEXT);
+    drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(), topic.body,
+             scaled(a, 440, 208, 628, 378), C_TEXT,
+             DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (a.tutorialTopic == 1 || a.tutorialTopic == 4) {
+        button(a, scaled(a, 532, 530, 160, 46), L"点击下载Npcap", CMD_NPCAP_DOWNLOAD, C_PRIMARY);
+        button(a, scaled(a, 714, 530, 160, 46), L"备用下载Npcap", CMD_NPCAP_BACKUP, C_SURFACE2);
+    }
+    button(a, scaled(a, 888, 626, 180, 48), L"关闭教程", CMD_TUTORIAL_CLOSE, C_SURFACE2);
+}
+
 static void render(App& a) {
     a.regions.clear();
     ID2D1RenderTarget* rt = a.rt.Get();
@@ -907,6 +1105,7 @@ static void render(App& a) {
     drawStatusBar(a);
     if (a.wizardActive) drawWizard(a);
     if (a.errorModal) drawErrorModal(a);
+    else if (a.tutorialTopic >= 0) drawTutorial(a);
     else if (a.infoModal) drawInfoModal(a);
     rt->EndDraw();
 }
@@ -917,8 +1116,8 @@ static void showWizardError(App& a, const std::wstring& code) {
     AppError e;
     e.what = L"向导填写的配置暂不可用";
     e.why = a.wizardMsg;
-    e.next = L"点“上一步”返回修改，修正后再点“下一步”。";
-    e.detail = L"当前步骤=" + std::to_wstring(a.wizardStep) + L"/3";
+    e.next = a.wizardStep <= 3 ? L"点“知道了”关闭提示，修改红框中的内容，再点“下一步”。" : L"点“知道了”，再点“上一步”返回修改。";
+    e.detail = L"当前步骤=" + std::to_wstring(a.wizardStep) + L"/4";
     e.code = code;
     showError(a, e);
 }
@@ -936,7 +1135,7 @@ static void wizardApply(App& a) {
         std::wstring proto = a.text[W_PROTOCOL].empty() ? L"ether" : a.text[W_PROTOCOL];
         bool sender = wizardIsSender(a);
         if (sender) {
-            if (!isValidIpv4(wideToUtf8(a.text[W_PEER_IP]))) {
+            if (proto == L"udp" && !isValidIpv4(wideToUtf8(a.text[W_PEER_IP]))) {
                 a.wizardMsg = L"对端 IP 不合法；返回上一步填写合法 IPv4。";
                 showWizardError(a, L"WIZ_IP_INVALID"); return;
             }
@@ -953,11 +1152,24 @@ static void wizardApply(App& a) {
             }
         }
     }
+    const int wizardFields[] = {F_SENDER_PORT, F_CROP, F_FPS, F_QUALITY, F_PAYLOAD};
+    for (int id : wizardFields) {
+        if (!wizardIsSender(a) && id != F_CROP) continue;
+        const FieldDef& f = g_fields[id-1];
+        if (!fieldValid(f, a.text[id])) { a.wizardStep=3; a.wizardMsg=std::wstring(f.label)+L"不能为空，范围为 "+f.unit+L"。请修改红框。"; showWizardError(a,L"WIZ_PARAMETER_INVALID"); return; }
+    }
     AppError err;
     ConfigData cfg = a.cfg;
+    cfg.crop = _wtoi(a.text[F_CROP].c_str());
+    if (wizardIsSender(a)) { cfg.port=_wtoi(a.text[F_SENDER_PORT].c_str()); cfg.fps=_wtoi(a.text[F_FPS].c_str()); cfg.quality=_wtoi(a.text[F_QUALITY].c_str()); cfg.maxPayload=_wtoi(a.text[F_PAYLOAD].c_str()); }
     cfg.role = wizardIsSender(a) ? "sender" : "receiver";
     cfg.senderProtocol = wideToUtf8(a.text[W_PROTOCOL].empty() ? L"ether" : a.text[W_PROTOCOL]);
     cfg.receiverProtocol = cfg.senderProtocol;
+    if (wizardIsSender(a)) {
+        cfg.udpDxjp = false;
+        if (cfg.udpRawChunked) cfg.udpRaw = 0;
+        cfg.udpRawChunked = false;
+    }
     cfg.adapterGuid = wideToUtf8(a.text[W_ADAPTER]);
     if (wizardIsSender(a)) {
         cfg.targetIp = wideToUtf8(a.text[W_PEER_IP]);
@@ -982,6 +1194,17 @@ static void wizardApply(App& a) {
     InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
+static void updateWizardAdapters(App& a) {
+    const bool ether = a.text[W_PROTOCOL] == L"ether";
+    a.wizardAdapters = listSystemAdapters();
+    auto& adapters = a.wizardAdapters;
+    adapters.erase(std::remove_if(adapters.begin(), adapters.end(), [ether](const AdapterInfo& ad) {
+        return !ad.up || (ether ? ad.wifi : ad.ip.empty());
+    }), adapters.end());
+    if (ether && a.text[W_ADAPTER].empty() && !adapters.empty())
+        a.text[W_ADAPTER] = adapters.front().guid;
+}
+
 static void wizardNext(App& a) {
     if (a.wizardStep == 1) {
         if (a.text[W_ROLE].empty()) {
@@ -991,13 +1214,10 @@ static void wizardNext(App& a) {
         // 角色仅存于 a.text[W_ROLE]（待定），此时不写 a.cfg.role；
         // 只有向导完成（wizardApply）才真正写 [App] role。
         a.wizardStep = 2;
-        auto adapters = listSystemAdapters();
-        if (!adapters.empty()) {
-            // listSystemAdapters 已按 Up > 速率 > 有线优先 排序，首项即推荐网卡。
-            a.text[W_ADAPTER] = adapters[0].guid;
-        }
-        a.text[W_PROTOCOL] = L"ether";
-        a.text[W_LISTEN] = L"4456";
+        if (a.text[W_PROTOCOL] != L"ether" && a.text[W_PROTOCOL] != L"udp")
+            a.text[W_PROTOCOL] = L"udp";
+        if (a.text[W_LISTEN].empty()) a.text[W_LISTEN] = L"4456";
+        updateWizardAdapters(a);
     } else if (a.wizardStep == 2) {
         bool ok = true;
         if (wizardIsSender(a)) {
@@ -1005,17 +1225,17 @@ static void wizardNext(App& a) {
             // UDP 需要合法对端 IP；ETHER 直连按 MAC 发送，不强制要求对端 IP。
             // 之前 ETHER 也强制校验 IP，导致只有 MAC 的直连环境无法完成向导。
             if (isUdp && !isValidIpv4(wideToUtf8(a.text[W_PEER_IP]))) {
-                a.wizardMsg = L"UDP 需要合法对端 IPv4；请填写或改用 ETHER。";
+                a.wizardMsg = L"接收端 IP 没填或格式不对。请在接收电脑的向导中选择正在联网的网卡，抄下显示的 IP，填到这里，例如 192.168.1.34。";
                 ok = false;
             }
             if (!isUdp && !isValidMac(wideToUtf8(a.text[W_PEER_MAC]))) {
-                a.wizardMsg = L"ETHER 直连需要合法对端 MAC。";
+                a.wizardMsg = L"接收端 MAC 没填或格式不对。请在接收电脑的向导中选择 ETHER，找到插着网线的网卡，抄下显示的 MAC，填到这里，例如 00:11:22:33:44:55。";
                 ok = false;
             }
         } else {
             int p = 0;
             if (!parseInt(wideToUtf8(a.text[W_LISTEN]), 1, 65535, p)) {
-                a.wizardMsg = L"监听端口需在 1-65535 之间。";
+                a.wizardMsg = L"接收端口不能为空，必须填写 1 到 65535 的数字。可填写 4456，并让发送端使用相同端口。";
                 ok = false;
             }
         }
@@ -1027,6 +1247,14 @@ static void wizardNext(App& a) {
         }
         a.wizardMsg.clear();
         a.wizardStep = 3;
+    } else if (a.wizardStep == 3) {
+        const int ids[] = {F_SENDER_PORT, F_CROP, F_FPS, F_QUALITY, F_PAYLOAD};
+        for (int id : ids) {
+            if (!wizardIsSender(a) && id != F_CROP) continue;
+            const FieldDef& f=g_fields[id-1];
+            if (!fieldValid(f,a.text[id])) { a.wizardMsg=std::wstring(f.label)+L"不能为空，范围为 "+f.unit+L"。请修改红框。"; showWizardError(a,L"WIZ_PARAMETER_INVALID"); InvalidateRect(a.hwnd,nullptr,FALSE); return; }
+        }
+        a.wizardMsg.clear(); a.wizardStep=4;
     }
     InvalidateRect(a.hwnd, nullptr, FALSE);
 }
@@ -1067,6 +1295,45 @@ static const AdapterInfo* adapterForConfig(const ConfigData& cfg,
     return nullptr;
 }
 
+static bool savePhoneSettings(App& a, AppError& err) {
+    const bool usePhone = a.phoneMode != PhoneMode::Standard;
+    if (!a.cfg.isSender() || (!usePhone && phoneModeFromConfig(a.cfg) == PhoneMode::Standard))
+        return true;
+
+    IniStore updated = a.ini;
+    if (usePhone) {
+        for (int id : kPhoneFields) {
+            for (const FieldDef& field : g_fields) {
+                if (field.id != id) continue;
+                const std::wstring& value = a.text[id];
+                if (fieldValid(field, value) &&
+                    (id != F_TARGET_IP || (!value.empty() && value != L"0.0.0.0"))) break;
+                err = {L"手机发射参数有误",
+                       L"请检查「" + std::wstring(field.label) + L"」的值。",
+                       id == F_TARGET_IP ? L"填写手机 APP 显示的 IPv4 地址，例如 192.168.1.34。"
+                                        : L"允许范围为 " + std::wstring(field.unit) + L"。",
+                       L"当前值：" + value, L"PHONE_CONFIG_INVALID"};
+                return false;
+            }
+        }
+        updated.set("Sender", "protocol", "udp");
+        updated.set("Sender", "target_ip", wideToUtf8(a.text[F_TARGET_IP]));
+        updated.set("Sender", "port", wideToUtf8(a.text[F_SENDER_PORT]));
+        updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
+        updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
+        updated.set("Sender", "fps", wideToUtf8(a.text[F_FPS]));
+    }
+    const bool obs = a.phoneMode == PhoneMode::Obs;
+    updated.set("Sender", "udp_dxjp", a.phoneMode == PhoneMode::Dxjp ? "1" : "0");
+    updated.set("Sender", "udp_raw", obs ? "1" : "0");
+    updated.set("Sender", "udp_raw_chunked", obs ? "1" : "0");
+    if (!updated.save(err)) return false;
+    a.ini = std::move(updated);
+    a.cfg.readFrom(a.ini);
+    syncTextFromConfig(a);
+    return true;
+}
+
 static void startEngine(App& a) {
     AppError err;
     if (!a.ini.exists()) {
@@ -1085,6 +1352,7 @@ static void startEngine(App& a) {
         err.code = L"CONFIG_ROLE_INVALID";
         showError(a, err); return;
     }
+    if (!savePhoneSettings(a, err)) { showError(a, err); return; }
     if (a.cfg.activeProtocol() == "ether" && !isProcessElevated()) {
         err.what = L"需要管理员权限";
         err.why = L"ETHER 模式要打开网卡收发原始以太网帧，普通权限无法访问 Npcap。";
@@ -1093,19 +1361,23 @@ static void startEngine(App& a) {
         err.code = L"ADMIN_REQUIRED";
         showError(a, err); return;
     }
-    if (a.cfg.isSender()) {
+    if (a.cfg.isSender() && a.phoneMode == PhoneMode::Standard && a.cfg.maxPayload >= 64 && a.cfg.maxPayload <= 9000) {
         std::vector<AdapterInfo> cache;
         const AdapterInfo* ad = adapterForConfig(a.cfg, cache);
         if (ad && ad->mtu > 0) {
-            const unsigned long need = static_cast<unsigned long>(a.cfg.maxPayload) +
-                (a.cfg.activeProtocol() == "udp" ? 28u : 34u);
+            const auto overhead = ether_stream::fragmentMtuOverhead(a.cfg.activeProtocol() == "udp");
+            const auto need = static_cast<unsigned long>(a.cfg.maxPayload) + overhead;
             if (need > ad->mtu) {
                 err.what = L"分片超过网卡 MTU";
                 err.why = L"当前 max_payload=" + std::to_wstring(a.cfg.maxPayload) +
-                    L" 字节，整帧 " + std::to_wstring(need) + L" 字节，超过网卡 " +
-                    std::to_wstring(ad->mtu) + L" 字节；启动后发送必失败。";
-                err.next = L"把 max_payload 降到 " + std::to_wstring(ad->mtu > 34 ? ad->mtu - 34 : 1400) +
-                    L" 以下，或换 2.5G 网卡并在网卡属性开启 9000 MTU（巨型帧）。";
+                    L" 字节，加上协议头后需要 " + std::to_wstring(need) + L" 字节，超过网卡 MTU " +
+                    std::to_wstring(ad->mtu) + L" 字节。";
+                if (ad->mtu >= overhead + 64) {
+                    err.next = L"在设置页把“分片大小”改为 " + std::to_wstring(ad->mtu - overhead) +
+                        L" 字节或更小。使用巨型帧时请确认链路两端均已开启。";
+                } else {
+                    err.next = L"在设置页选择 MTU 更大的网卡，或恢复当前网卡的默认 MTU。";
+                }
                 err.detail = L"网卡=" + ad->name + L"；配置 GUID=" + utf8ToWide(a.cfg.adapterGuid) +
                     L"；MTU=" + std::to_wstring(ad->mtu) + L"；需要=" + std::to_wstring(need);
                 err.code = L"CFG_MTU";
@@ -1136,18 +1408,86 @@ static void stopEngine(App& a) {
     InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
+static void updateHzBox(App& a) {
+    if (!a.hzboxProcess) return;
+    if (WaitForSingleObject(a.hzboxProcess, 0) == WAIT_OBJECT_0) {
+        CloseHandle(a.hzboxProcess);
+        a.hzboxProcess = nullptr;
+        a.hzboxPid = 0;
+        a.hzboxClosePending = false;
+        return;
+    }
+    if (!a.hzboxClosePending) return;
+    for (HWND window = FindWindowW(L"HzBoxWindow", nullptr); window;
+         window = FindWindowExW(nullptr, window, L"HzBoxWindow", nullptr)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (pid == a.hzboxPid) {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            break;
+        }
+    }
+}
+
 static void handleCommand(App& a, int id) {
     switch (id) {
+    case CMD_NPCAP_DOWNLOAD:
+    case CMD_NPCAP_BACKUP: {
+        const wchar_t* url = id == CMD_NPCAP_DOWNLOAD ? L"https://share.feijipan.com/s/fmg0nEes" : L"https://yezi-jinn.lanzoub.com/ivxr54ip9iwh";
+        auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(a.hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32) showError(a, {L"无法打开下载页面", L"Windows 无法启动默认浏览器。", L"请检查默认浏览器设置后重试。", L"错误码=" + std::to_wstring(result), L"NPCAP_OPEN_FAILED"});
+        break;
+    }
+    case CMD_AUTHOR: {
+        auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(a.hwnd, L"open", L"https://github.com/yezijinn", nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32) showError(a, {L"无法打开作者主页", L"Windows 无法启动默认浏览器。", L"请检查默认浏览器设置后重试。", L"错误码=" + std::to_wstring(result), L"AUTHOR_OPEN_FAILED"});
+        break;
+    }
+    case CMD_HZBOX: {
+        updateHzBox(a);
+        if (a.hzboxProcess) {
+            a.hzboxClosePending = true;
+            updateHzBox(a);
+            break;
+        }
+        wchar_t path[32768]{};
+        if (!GetModuleFileNameW(nullptr, path, ARRAYSIZE(path))) {
+            showError(a, makeWin32Error(L"获取程序路径", GetLastError(), L"请重新启动 LanStream。"));
+            break;
+        }
+        std::wstring command = L"\"" + std::wstring(path) + L"\" --hzbox";
+        STARTUPINFOW si{}; si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            showError(a, makeWin32Error(L"启动 HzBox", GetLastError(), L"请检查程序文件和系统资源后重试。"));
+        } else {
+            CloseHandle(pi.hThread);
+            a.hzboxProcess = pi.hProcess;
+            a.hzboxPid = pi.dwProcessId;
+        }
+        break;
+    }
     case CMD_TAB_RUN: a.tab = 0; break;
     case CMD_TAB_DIAG: a.tab = 1; refreshDiagnostics(a.diags, a.cfg, a.ini); break;
     case CMD_TAB_SET: a.tab = 2; syncTextFromConfig(a); break;
     case CMD_CLOSE_ERROR: a.errorModal = false; a.lastError.clear(); break;
     case CMD_CLOSE_INFO: a.infoModal = false; a.infoTitle.clear(); a.infoBody.clear(); break;
+    case CMD_TUTORIAL: a.tutorialTopic = 0; break;
+    case CMD_TUTORIAL_CLOSE: a.tutorialTopic = -1; break;
     case CMD_COPY_ERROR: {
         AppError e;
         if (!copyToClipboard(a.lastError.text(), &e)) guiLog(L"复制错误详情失败 " + e.text());
         break;
     }
+    case CMD_PHONE_DXJP:
+    case CMD_PHONE_OBS:
+        if (a.phoneMode == PhoneMode::Standard && a.cfg.senderProtocol != "udp")
+            a.text[F_SENDER_PORT] = L"12345";
+        a.phoneMode = id == CMD_PHONE_DXJP ? PhoneMode::Dxjp : PhoneMode::Obs;
+        break;
+    case CMD_PHONE_STANDARD:
+        a.phoneMode = PhoneMode::Standard;
+        break;
     case CMD_START: if (a.engine.running()) stopEngine(a); else startEngine(a); break;
     case CMD_CLEAR_LOG:
         if (a.engine.running()) {
@@ -1305,7 +1645,8 @@ static void handleCommand(App& a, int id) {
                  L"LanStream 桌面端 v1.0\n"
                  L"纯 C++17 / Win32 / Direct2D + DirectWrite。\n"
                  L"单 exe：运行页以 --engine 派生自身为隐藏引擎进程。\n"
-                 L"引擎有 Job 守护，退出/崩溃自动清理。");
+                 L"引擎有 Job 守护，退出/崩溃自动清理。\n\n"
+                 L"作者主页 https://github.com/yezijinn");
         break;
     case CMD_WIZ_BACK: if (a.wizardStep > 1) --a.wizardStep; break;
     case CMD_WIZ_CANCEL: {
@@ -1321,11 +1662,18 @@ static void handleCommand(App& a, int id) {
     // 角色只记为待定值，保存前 a.cfg.role 与配置文件保持不变。
     case CMD_ROLE_SENDER: a.text[W_ROLE] = L"sender"; break;
     case CMD_ROLE_RECEIVER: a.text[W_ROLE] = L"receiver"; break;
-    case CMD_PROTO_ETHER: a.text[W_PROTOCOL] = L"ether"; break;
-    case CMD_PROTO_UDP: a.text[W_PROTOCOL] = L"udp"; break;
+    case CMD_PROTO_ETHER:
+    case CMD_PROTO_UDP:
+        a.text[W_PROTOCOL] = (id == CMD_PROTO_ETHER ? L"ether" : L"udp");
+        a.text[W_ADAPTER].clear();
+        updateWizardAdapters(a);
+        break;
     default:
-        if (id >= CMD_WIZ_ADAPTER && id < CMD_WIZ_ADAPTER + 100) {
-            auto adapters = listSystemAdapters();
+        if (id >= CMD_TUTORIAL_TOPIC &&
+            id < CMD_TUTORIAL_TOPIC + static_cast<int>(ARRAYSIZE(kTutorial))) {
+            a.tutorialTopic = id - CMD_TUTORIAL_TOPIC;
+        } else if (id >= CMD_WIZ_ADAPTER && id < CMD_WIZ_ADAPTER + 100) {
+            const auto& adapters = a.wizardAdapters;
             int i = id - CMD_WIZ_ADAPTER;
             if (i >= 0 && i < static_cast<int>(adapters.size())) a.text[W_ADAPTER] = adapters[i].guid;
         } else if (id >= CMD_DIAG_ITEM_BASE && id < CMD_DIAG_ITEM_BASE + 100) {
@@ -1359,18 +1707,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         AppError err;
         bool loaded = a.ini.load(guiConfigPath(), err);
         if (loaded) a.cfg.readFrom(a.ini);
-        if (!loaded && hasConfigOverride()) {
-            AppError ce;
-            ce.what = L"指定的配置文件无法读取";
-            ce.why = L"命令行 --config 指定的文件不存在，或路径被空格截断。";
-            ce.next = L"检查路径；含空格或中文时写成 --config \"完整路径\"。";
-            ce.detail = L"路径=" + guiConfigPath();
-            ce.code = L"CONFIG_OVERRIDE";
-            showError(a, ce);
+        if (!loaded && (hasConfigOverride() || a.ini.exists())) {
+            showError(a, err);
         } else if (!loaded || a.cfg.role != "sender" && a.cfg.role != "receiver") {
             a.wizardActive = true; a.wizardStep = 1;
             a.text[W_ROLE] = L"sender";
-            a.text[W_PROTOCOL] = L"ether";
+            a.text[W_PROTOCOL] = L"udp";
         } else {
             syncTextFromConfig(a);
         }
@@ -1407,17 +1749,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE: {
+        if (wp == SIZE_MINIMIZED) return 0;
         a.w = LOWORD(lp); a.h = HIWORD(lp);
         a.sx = a.w / 1280.0f; a.sy = a.h / 800.0f;
         recreateFonts(a);
         if (a.rt) a.rt->Resize(D2D1::SizeU(static_cast<UINT32>(a.w), static_cast<UINT32>(a.h)));
+        a.editLayoutDirty = a.focus >= 0;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_TIMER: {
         ++a.tickCount;
+        bool hadHzBox = a.hzboxProcess != nullptr;
+        updateHzBox(a);
+        if (hadHzBox && !a.hzboxProcess) InvalidateRect(hwnd, nullptr, FALSE);
+        bool redraw = !a.notice.empty() && ::GetTickCount64() >= a.noticeUntil;
+        if (redraw) a.notice.clear();
         if (a.engine.running()) {
-            if (a.tickCount % 6 == 0) a.engine.refreshLog();
+            if (a.tickCount % 6 == 0) {
+                a.engine.refreshLog();
+                redraw |= a.tab == 0 && !a.wizardActive;
+            }
+            redraw |= !a.cfg.isSender() && a.tab == 0 && !a.wizardActive &&
+                      !a.errorModal && !a.infoModal;
         } else if (a.engineStarted && !a.engineExitHandled) {
             DWORD code = 0;
             if (a.engine.hasExited(&code)) {
@@ -1429,6 +1783,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 a.engine.stop(a.lastError);
                 a.preview.reset();
                 a.engine.refreshLog();
+                redraw = true;
                 if (code != 0) {
                     AppError e;
                     e.what = L"引擎异常退出";
@@ -1436,23 +1791,49 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     e.next = L"查看下方日志最后几行定位原因；修复后重新点“开始”。";
                     e.detail = L"日志=" + a.engine.logPath();
                     const auto& ls = a.engine.logLines();
-                    if (!ls.empty()) e.detail += L"\n最后一行=" + ls.back();
+                    for (auto it = ls.rbegin(); it != ls.rend(); ++it) {
+                        const auto next = it->find(L"下一步：");
+                        if (it->rfind(L"[错误] ", 0) != 0 || next == std::wstring::npos) continue;
+                        e.why = it->substr(5, next - 5);
+                        e.next = it->substr(next + 4);
+                        break;
+                    }
                     e.code = L"ENGINE_EXIT_" + std::to_wstring(code);
                     showError(a, e);
                 }
             }
         }
-        if (!a.cfg.isSender() && a.tab == 0 && !a.wizardActive) {
-            // Preview 在绘制时刷新
-        }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (redraw && !::IsIconic(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_COMMAND:
+        if (reinterpret_cast<HWND>(lp) == a.edit && HIWORD(wp) == EN_CHANGE && a.focus >= 0) {
+            wchar_t value[1025]{};
+            const int length = ::GetWindowTextW(a.edit, value, ARRAYSIZE(value));
+            a.text[a.focus].assign(value, length);
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == a.edit) {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            ::SetTextColor(hdc, RGB(0xE8, 0xEE, 0xF6));
+            ::SetBkColor(hdc, RGB(0x12, 0x1A, 0x24));
+            return reinterpret_cast<LRESULT>(a.editBrush);
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         ::BeginPaint(hwnd, &ps);
         if (a.rt) render(a);
         ::EndPaint(hwnd, &ps);
+        if (a.editLayoutDirty && a.focus >= 0) {
+            a.editLayoutDirty = false;
+            for (const auto& region : a.regions) {
+                if (region.id != a.focus + 1000) continue;
+                positionEdit(a, region.r);
+                break;
+            }
+        }
         return 0;
     }
     case WM_MOUSEMOVE: {
@@ -1477,16 +1858,23 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto it = a.regions.rbegin(); it != a.regions.rend(); ++it)
             if (it->enabled && inside(it->r, x, y)) { a.pressId = it->id; break; }
         if (a.pressId == CMD_LOG_SCROLL) a.logDragging = true;
-        if (a.pressId >= 1000) a.focus = a.pressId - 1000;
+        if (a.focus >= 0 && a.pressId != a.focus + 1000) finishEdit(a);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_LBUTTONUP: {
         float x = static_cast<float>(LOWORD(lp)), y = static_cast<float>(HIWORD(lp));
-        int id = -1;
+        const Region* clicked = nullptr;
         for (auto it = a.regions.rbegin(); it != a.regions.rend(); ++it)
-            if (it->enabled && inside(it->r, x, y)) { id = it->id; break; }
-        if (id >= 0 && id == a.pressId && id != CMD_LOG_SCROLL) handleCommand(a, id);
+            if (it->enabled && inside(it->r, x, y)) { clicked = &*it; break; }
+        if (clicked && clicked->id == a.pressId && clicked->id != CMD_LOG_SCROLL) {
+            if (clicked->kind == Kind::Input) {
+                beginEdit(a, *clicked);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                handleCommand(a, clicked->id);
+            }
+        }
         if (a.logDragging) { a.logDragging = false; InvalidateRect(hwnd, nullptr, FALSE); }
         a.pressId = -1;
         return 0;
@@ -1495,10 +1883,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COPYDATA: {
         // 单实例：第二实例把命令行配置路径传过来
         auto* cd = reinterpret_cast<COPYDATASTRUCT*>(lp);
-        if (cd && cd->dwData == 1 && cd->lpData) {
-            std::wstring p(static_cast<const wchar_t*>(cd->lpData), cd->cbData / sizeof(wchar_t));
-            if (!p.empty()) { setConfigOverride(p); AppError err;
-                if (a.ini.load(p, err)) { a.cfg.readFrom(a.ini); syncTextFromConfig(a); }
+        if (cd && cd->dwData == 1 && cd->lpData && cd->cbData >= sizeof(wchar_t) &&
+            cd->cbData % sizeof(wchar_t) == 0) {
+            const auto* chars = static_cast<const wchar_t*>(cd->lpData);
+            const size_t length = cd->cbData / sizeof(wchar_t);
+            if (chars[length - 1] == L'\0' && chars[0] != L'\0') {
+                const std::wstring path(chars, length - 1);
+                if (a.engine.running()) {
+                    showError(a, {L"运行中无法切换配置", L"当前引擎正在使用已加载的配置。",
+                        L"点击“停止”后，再打开指定配置。", path, L"CONFIG_IN_USE"});
+                } else {
+                    AppError err;
+                    IniStore other;
+                    if (other.load(path, err)) {
+                        finishEdit(a);
+                        setConfigOverride(path);
+                        a.ini = std::move(other);
+                        a.cfg.readFrom(a.ini);
+                        syncTextFromConfig(a);
+                        a.wizardActive = false;
+                        refreshDiagnostics(a.diags, a.cfg, a.ini);
+                    } else {
+                        showError(a, err);
+                    }
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
             }
         }
         // 从最小化恢复并置前；否则用户双击第二实例时看不到任何反馈。
@@ -1508,6 +1917,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_DESTROY:
         ::KillTimer(hwnd, 1);
+        if (a.hzboxProcess) CloseHandle(a.hzboxProcess);
+        if (a.edit) ::DestroyWindow(a.edit);
+        if (a.editFont) ::DeleteObject(a.editFont);
+        if (a.editBrush) ::DeleteObject(a.editBrush);
         a.engine.stop(a.lastError);
         a.preview.reset();  // 退出前释放 SHM 映射/位图，避免旧句柄残留
         PostQuitMessage(0);
@@ -1517,83 +1930,54 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------- 入口 ----------
+int runHzBox(HINSTANCE instance);
+
 // 引擎入口声明：单 exe 下由 wWinMain 按 --engine 分派（外部链接，实现见 sender/receiver.cpp）。
 int runSender(int argc, char* argv[]);
 int runReceiver(int argc, char* argv[]);
 void setSenderConfigPath(const std::wstring& p);
 void setReceiverConfigPath(const std::wstring& p);
 
-// 从原始命令行解析 --engine <sender|receiver> 与 --config "<path>"。
-// 两个 token 各自从命令行起点查找，顺序无关；路径支持空格/中文/引号。
-// 解析约定：出现 --engine 即视为引擎模式；缺 config 或缺/错 role 返回 false，
-// 由调用方直接 return 2，绝不回落 GUI。
-static bool parseEngineArgs(PWSTR lpCmd, std::wstring& role, std::wstring& config, bool& hasEngine) {
-    if (!lpCmd) return false;
-    const std::wstring args(lpCmd);
-    const size_t ep = args.find(L"--engine");
-    hasEngine = (ep != std::wstring::npos);
-    if (!hasEngine) return false;
-    // role 紧跟 --engine；按参数 token 边界取。
-    const size_t eq = args.find_first_not_of(L" \t", ep + 8);
-    if (eq == std::wstring::npos) return false;
-    const size_t ee = args.find_first_of(L" \t", eq);
-    role = args.substr(eq, ee == std::wstring::npos ? std::wstring::npos : ee - eq);
-    // --config 独立从头查找，顺序无关。
-    const size_t cp = args.find(L"--config");
-    if (cp == std::wstring::npos) return false;
-    size_t cq = args.find_first_not_of(L" \t", cp + 8);
-    if (cq == std::wstring::npos) return false;
-    if (args[cq] == L'"') {
-        const size_t close = args.find(L'"', cq + 1);
-        if (close == std::wstring::npos) return false;
-        config = args.substr(cq + 1, close - cq - 1);
-    } else {
-        const size_t ce = args.find_first_of(L" \t", cq);
-        config = args.substr(cq, ce == std::wstring::npos ? std::wstring::npos : ce - cq);
-    }
-    return !role.empty() && !config.empty();
-}
-
-extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmd, int nCmd) {
+// 由 Windows 拆分参数，配置路径内的空格与 --engine 字样保留原意。
+extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
     (void)nCmd;
-    // 引擎分派早于任何 GUI 初始化（DPI/单实例/窗口类/D2D/消息循环）。
-    std::wstring engineRole, engineConfig;
-    bool hasEngine = false;
-    if (parseEngineArgs(lpCmd, engineRole, engineConfig, hasEngine)) {
-        if (engineRole == L"sender") {
-            setSenderConfigPath(engineConfig);
-            return runSender(0, nullptr);
-        }
-        if (engineRole == L"receiver") {
-            setReceiverConfigPath(engineConfig);
-            return runReceiver(0, nullptr);
-        }
-        return 2;  // 未知 role：引擎模式不进 GUI。
-    }
-    if (hasEngine) return 2;  // 有 --engine 但 role/config 缺失：直接退出，不回落 GUI。
-    // 声明 Per-Monitor DPI 感知：系统不会位图拉伸，WM_DPICHANGED 由本窗口处理。
-    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    // 解析 --config <path>
-    if (lpCmd) {
-        std::wstring args(lpCmd);
-        size_t p = args.find(L"--config");
-        if (p != std::wstring::npos) {
-            size_t q = args.find_first_not_of(L" \t", p + 8);
-            if (q != std::wstring::npos) {
-                std::wstring path;
-                if (args[q] == L'"') {
-                    // 带引号：取到右引号，允许路径含空格/中文。
-                    size_t close = args.find(L'"', q + 1);
-                    if (close != std::wstring::npos)
-                        path = args.substr(q + 1, close - q - 1);
-                } else {
-                    size_t e = args.find_first_of(L" \t", q);
-                    path = args.substr(q, e == std::wstring::npos ? std::wstring::npos : e - q);
-                }
-                if (!path.empty()) setConfigOverride(path);
+    std::wstring role, config;
+    bool hasEngine = false, configSpecified = false;
+    int count = 0;
+    if (LPWSTR* args = ::CommandLineToArgvW(::GetCommandLineW(), &count)) {
+        for (int i = 1; i < count; ++i) {
+            const std::wstring_view arg(args[i]);
+            if (arg == L"--hzbox") { LocalFree(args); return runHzBox(hInst); }
+            if (arg == L"--engine") {
+                hasEngine = true;
+                if (i + 1 < count && args[i + 1][0] != L'-') role = args[++i];
+            } else if (arg == L"--config") {
+                configSpecified = true;
+                if (i + 1 < count && args[i + 1][0] != L'-') config = args[++i];
             }
         }
+        ::LocalFree(args);
     }
+    // 引擎分派早于任何 GUI 初始化，参数错误写入引擎日志。
+    if (hasEngine) {
+        if (!config.empty() && role == L"sender") {
+            setSenderConfigPath(config);
+            return runSender(0, nullptr);
+        }
+        if (!config.empty() && role == L"receiver") {
+            setReceiverConfigPath(config);
+            return runReceiver(0, nullptr);
+        }
+        std::fprintf(stderr, "[错误] 引擎需要角色 sender 或 receiver，并指定有效的 --config 路径。\n");
+        return 2;
+    }
+    if (configSpecified && config.empty()) {
+        ::MessageBoxW(nullptr, L"--config 后缺少文件路径。\n请填写完整路径，路径含空格时用双引号括起来。",
+                      L"LanStream · 无法读取配置", MB_OK | MB_ICONERROR);
+        return 2;
+    }
+    if (!config.empty()) setConfigOverride(config);
+    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // 单实例
     HANDLE mutex = ::CreateMutexW(nullptr, TRUE, L"Local\\LanStreamGUI_SingleInstance");
     if (mutex && ::GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1602,7 +1986,7 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmd, int nCmd
             if (::IsIconic(other)) ::ShowWindow(other, SW_RESTORE);
             ::SetForegroundWindow(other);
             COPYDATASTRUCT cd{};
-            std::wstring cfg = guiConfigPath();
+            const std::wstring& cfg = config;
             cd.dwData = 1; cd.cbData = static_cast<DWORD>((cfg.size() + 1) * sizeof(wchar_t));
             cd.lpData = const_cast<wchar_t*>(cfg.c_str());
             ::SendMessageW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cd));
@@ -1618,7 +2002,10 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmd, int nCmd
     wc.lpszClassName = L"LanStreamGUI";
     wc.hbrBackground = static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH));
     wc.hCursor = ::LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
-    wc.hIcon = ::LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    wc.hIcon = static_cast<HICON>(::LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(::LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
     // 启动失败必须写明原因与下一步，不能静默 exit(1)（五字段错误，见 AppError::text）。
     if (!::RegisterClassExW(&wc)) {
         DWORD code = ::GetLastError();
@@ -1639,7 +2026,7 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmd, int nCmd
     int w = 1280, h = 800;
     RECT rc{0, 0, w, h};
     ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
-    HWND hwnd = ::CreateWindowExW(0, L"LanStreamGUI", L"LanStream", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = ::CreateWindowExW(0, L"LanStreamGUI", L"LanStream", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, hInst, nullptr);
     if (!hwnd) {
@@ -1657,16 +2044,16 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmd, int nCmd
         if (mutex) ::CloseHandle(mutex);
         return 1;
     }
-    ::ShowWindow(hwnd, SW_SHOW);
-    ::UpdateWindow(hwnd);
-
-    // 暗色系统标题栏：Win10 19044 对属性 20 返回 S_OK 但不生效，必须同时设 19。
-    // 两个属性都设置，哪个生效由系统版本决定；失败不影响自绘暗色客户区。
+    // 在窗口首次显示前设置暗色，避免 DWM 缓存浅色标题栏。
     {
         const BOOL dark = TRUE;
         ::DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
         ::DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+        ::SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
+    ::ShowWindow(hwnd, SW_SHOW);
+    ::UpdateWindow(hwnd);
 
     MSG msg{};
     while (::GetMessageW(&msg, nullptr, 0, 0)) {
