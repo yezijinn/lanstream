@@ -603,24 +603,30 @@ bool isProcessElevated() {
 
 void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, const IniStore& ini) {
     out.clear();
-    if ((cfg.isSender() && cfg.ndi) || (!cfg.isSender() && cfg.receiverProtocol == "ndi")) {
+    const bool ndi = (cfg.isSender() && cfg.ndi) || (!cfg.isSender() && cfg.receiverProtocol == "ndi");
+    const auto proto = cfg.activeProtocol();
+    const bool ether = !ndi && (proto == "ether" || proto == "auto");
+    {
         DWORD error = ERROR_SUCCESS;
         if (const auto module = ndi_runtime::load(error)) {
+            const bool usable = GetProcAddress(module, "NDIlib_initialize") &&
+                GetProcAddress(module, cfg.isSender() ? "NDIlib_send_create" : "NDIlib_recv_create_v3");
             FreeLibrary(module);
-            out.push_back(makeDiag(L"NDI 6 Runtime", 0, L"已找到并加载 x64 运行库。", L"无需操作。"));
+            out.push_back(makeDiag(L"NDI 6 Runtime", usable ? 0 : 2,
+                usable ? L"已加载 x64 运行库，找到当前角色所需的创建接口。" : L"运行库缺少当前角色所需的 NDI 接口。",
+                usable ? L"无需操作。" : L"重新安装 NDI 6 x64 Runtime 后再检查。"));
         } else {
             out.push_back(makeDiag(L"NDI 6 Runtime", 2,
                 error == ERROR_FILE_NOT_FOUND ? L"未找到 x64 运行库。" : L"Windows 无法加载 x64 运行库。",
                 L"从 https://ndi.link/NDIRedistV6 安装或修复后重试。",
                 L"Windows 错误码=" + std::to_wstring(error)));
         }
-        if (!cfg.isSender()) {
+        {
             const bool hasSource = !ini.get("Receiver", "ndi_source").empty();
             out.push_back(makeDiag(L"NDI 源", hasSource ? 0 : 1,
                 hasSource ? L"配置已保存 NDI 源。" : L"尚未选择 NDI 源。",
                 L"在运行页点击「搜索 NDI 源」，确认发送端在线。"));
         }
-        return;
     }
     // 1. 管理员权限
     {
@@ -635,7 +641,8 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
         wchar_t sys[MAX_PATH]{};
         ::GetSystemDirectoryW(sys, MAX_PATH);
         std::wstring dll = std::wstring(sys) + L"\\wpcap.dll";
-        bool hasDll = ::GetFileAttributesW(dll.c_str()) != INVALID_FILE_ATTRIBUTES;
+        bool hasDll = ::GetFileAttributesW(dll.c_str()) != INVALID_FILE_ATTRIBUTES ||
+            ::GetFileAttributesW((std::wstring(sys) + L"\\Npcap\\wpcap.dll").c_str()) != INVALID_FILE_ATTRIBUTES;
         SC_HANDLE scm = ::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
         SC_HANDLE svc = scm ? ::OpenServiceW(scm, L"npcap", SERVICE_QUERY_STATUS) : nullptr;
         SERVICE_STATUS ss{};
@@ -770,15 +777,18 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
         WSADATA wsaData{};
         bool wsaOk = ::WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
         int port = cfg.isSender() ? cfg.port : cfg.listenPort;
-        bool occupied = false;
+        int bindError = 0;
         SOCKET s = wsaOk ? ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP) : INVALID_SOCKET;
         if (s != INVALID_SOCKET) {
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_addr.s_addr = htonl(INADDR_ANY);
             addr.sin_port = htons(static_cast<u_short>(port));
-            if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR)
-                occupied = ::WSAGetLastError() == WSAEADDRINUSE;
+            const int exclusive = 1;
+            if (::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+                             sizeof(exclusive)) == SOCKET_ERROR ||
+                ::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR)
+                bindError = ::WSAGetLastError();
             ::closesocket(s);
         }
         if (wsaOk) ::WSACleanup();
@@ -788,10 +798,12 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
                 L"确认 Winsock 正常（WSAStartup 成功）；必要时重启后重试。",
                 L"WSAStartup=" + std::wstring(wsaOk ? L"成功" : L"失败") +
                 L" 端口=" + std::to_wstring(port)));
-        } else if (occupied)
-            out.push_back(makeDiag(L"端口占用", 2, L"UDP 端口 " + std::to_wstring(port) + L" 已被占用。",
-                L"关闭占用端口的程序，或到设置页换一个端口（两端必须一致）。",
-                L"端口=" + std::to_wstring(port)));
+        } else if (bindError)
+            out.push_back(makeDiag(L"端口占用", 2,
+                L"UDP 端口 " + std::to_wstring(port) +
+                    (bindError == WSAEADDRINUSE ? L" 已被占用。" : L" 无法独占绑定。"),
+                L"检查所填端口是否被占用或保留，或在收发两端改用同一个可用端口。",
+                L"端口=" + std::to_wstring(port) + L"，Winsock 错误码=" + std::to_wstring(bindError)));
         else
             out.push_back(makeDiag(L"端口占用", 0, L"UDP 端口 " + std::to_wstring(port) + L" 可以绑定。",
                 L"无需操作。"));
@@ -799,7 +811,7 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
     // 9. 对端可达
     {
         if (cfg.isSender() && cfg.activeProtocol() == "udp") {
-            if (!isValidIpv4(cfg.targetIp))
+            if (!isValidIpv4(cfg.targetIp) || cfg.targetIp == "0.0.0.0")
                 out.push_back(makeDiag(L"对端可达", 2, L"对端 IP 不是合法 IPv4。",
                     L"到设置页填写正确的对端 IP，例如 192.168.1.20。", L"当前值=" + utf8ToWide(cfg.targetIp)));
             else {
@@ -819,7 +831,7 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
                     cfg.targetMac.empty() ? L"未填 MAC，程序将自动 ARP 解析。" : L"目标 MAC 格式正确。",
                     L"确保网线直连且对端已开机。"));
         } else {
-            out.push_back(makeDiag(L"对端可达", 0, L"接收端为被动监听，不主动访问对端。",
+            out.push_back(makeDiag(L"对端可达", 1, L"本机无法通过监听配置判断发送端是否在线。",
                 L"确认发送端已启动且协议/端口一致。"));
         }
     }
@@ -828,7 +840,7 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
         HANDLE h = ::OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\LanStreamFrame_v1");
         if (!h)
             out.push_back(makeDiag(L"共享内存", 1, L"当前没有接收端创建共享内存。",
-                L"先在另一台电脑启动接收端；本项在运行后才会有结果。",
+                L"在本机启动接收端并收到画面后重新检查。",
                 L"名称=Local\\LanStreamFrame_v1"));
         else {
             void* p = ::MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(ether_stream::ShmHeader));
@@ -855,6 +867,48 @@ void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, con
         L"，端口=" + std::to_wstring(cfg.isSender() ? cfg.port : cfg.listenPort) +
         L"。程序无法读取对端配置，请手动确认。",
         L"在另一台电脑的设置页核对协议、端口、分片大小是否一致。"));
+
+    for (auto& d : out) {
+        bool needed = true;
+        if (d.name == L"NDI 6 Runtime") {
+            needed = ndi;
+            d.purpose = L"检查 Windows 能否加载 NDI 收发所需的运行库。";
+        } else if (d.name == L"NDI 源") {
+            needed = ndi && !cfg.isSender();
+            d.purpose = L"检查 NDI 接收端是否保存了画面源。源是否在线可在运行页搜索确认。";
+        } else if (d.name == L"管理员权限" || d.name == L"Npcap 驱动与服务") {
+            needed = ether;
+            d.purpose = d.name == L"管理员权限" ? L"检查是否有权使用 ETHER 原始网卡收发。"
+                                                : L"检查 ETHER 抓包所需的 Npcap 驱动和服务。";
+        } else if (d.name == L"配置文件" || d.name == L"角色") {
+            d.purpose = d.name == L"角色" ? L"检查这台电脑设为发送端还是接收端。" : L"检查程序能否读取本机保存的设置。";
+        } else if (d.name == L"网卡选择" || d.name == L"网卡链路") {
+            needed = !ndi;
+            d.purpose = L"确认 LanStream 配置的网卡可用。NDI 的网络接口由运行库管理。";
+        } else if (d.name == L"分片与 MTU") {
+            needed = !ndi && !cfg.udpDxjp && !cfg.udpRawChunked;
+            d.purpose = L"检查常规发送的分片能否放进网卡允许的数据包。";
+        } else if (d.name == L"端口占用") {
+            needed = !ndi && !cfg.isSender() && proto != "ether";
+            d.purpose = L"检查本机 UDP 接收端能否绑定监听端口。";
+        } else if (d.name == L"共享内存") {
+            needed = !cfg.isSender();
+            d.purpose = L"检查运行中的 LanStream 接收端是否发布了可读取的预览画面。";
+        } else {
+            needed = !ndi;
+            d.purpose = L"核对网络目标或两端配置。是否能收到画面以实际预览为准。";
+        }
+        if (!needed) {
+            d.status = 3;
+            if (d.name != L"NDI 6 Runtime" && d.name != L"Npcap 驱动与服务") {
+                d.why = L"这项检查不影响当前模式。";
+                d.next = L"当前无需处理。切换模式后可重新检查。";
+                d.detail.clear();
+            } else {
+                d.next = L"当前无需安装。切换到需要此组件的模式时可使用下方下载入口。";
+            }
+        }
+    }
 }
 
 std::vector<DiagResult> runDiagnostics(const ConfigData& cfg, const IniStore& ini) {
@@ -957,7 +1011,7 @@ bool EngineProcess::start(const std::wstring& role, const std::wstring& configPa
     ::GetLocalTime(&st);
     wchar_t logName[80]{};
     swprintf_s(logName, L"%s-%04d%02d%02d-%02d%02d%02d.log",
-               role == L"sender" ? L"sender" : L"receiver",
+               role.c_str(),
                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     logPath_ = logDir + L"\\" + logName;
 
@@ -972,7 +1026,7 @@ bool EngineProcess::start(const std::wstring& role, const std::wstring& configPa
         return false;
     }
 
-    const std::wstring engineRole = (role == L"sender" || role == L"receiver") ? role : L"sender";
+    const std::wstring engineRole = (role == L"sender" || role == L"receiver" || role == L"screenshot") ? role : L"sender";
     // 用自身绝对路径自派生：同 exe、不同 --engine，进程隔离/Job/日志完全保留。
     std::wstring cmd = L"\"" + exe + L"\" --engine " + engineRole +
                        L" --config \"" + configPath + L"\"";

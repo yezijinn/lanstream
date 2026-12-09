@@ -118,10 +118,11 @@ std::vector<AdapterInfo> listSystemAdapters();
 // ---------- 诊断 ----------
 struct DiagResult {
     std::wstring name;
-    int status = 0;  // 0=PASS 1=WARN 2=FAIL
+    int status = 0;  // 0=通过，1=待确认，2=需修复，3=当前不用
     std::wstring why;
     std::wstring next;
     std::wstring detail;
+    std::wstring purpose;
 };
 std::vector<DiagResult> runDiagnostics(const ConfigData& cfg, const IniStore& ini);
 void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, const IniStore& ini);

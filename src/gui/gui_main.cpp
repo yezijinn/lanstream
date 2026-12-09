@@ -1,5 +1,6 @@
 // gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
 #include "gui.h"
+#include "desktop_screenshot.h"
 #include "../common/protocol.h"
 #include "../common/ndi_receive.h"
 #include "update_check.h"
@@ -88,6 +89,7 @@ enum {
 };
 // 向导字段 ID（与设置字段分开，避免共用 text 映射）
 enum { W_ROLE = 100, W_PROTOCOL, W_ADAPTER, W_PEER_IP, W_PEER_MAC, W_LISTEN };
+enum { F_SHOT_DIR = 150, F_SHOT_INTERVAL };
 
 // 控件命令 ID
 enum {
@@ -100,6 +102,7 @@ enum {
     CMD_TUTORIAL = 200, CMD_TUTORIAL_CLOSE, CMD_TUTORIAL_TOPIC,
     CMD_NPCAP_DOWNLOAD = 220, CMD_NPCAP_BACKUP, CMD_CHECK_UPDATE, CMD_UPDATE_OPEN,
     CMD_YUNMENG_METHOD = 230, CMD_NDI_TUTORIAL_METHOD = 234,
+    CMD_NDI_DOWNLOAD = 238, CMD_NDI_BACKUP,
     CMD_DIAG_ITEM_BASE = 300, CMD_ROLE_SENDER = 400, CMD_ROLE_RECEIVER,
     CMD_PROTO_ETHER, CMD_PROTO_UDP,
     // 网卡行用 CMD_WIZ_ADAPTER+i；旧值 119 与 CMD_CLOSE_ERROR/COPY/CLOSE_INFO
@@ -109,6 +112,8 @@ enum {
     CMD_NDI,
     CMD_NDI_RECEIVE = 470, CMD_NDI_SEARCH, CMD_NDI_PREV, CMD_NDI_NEXT,
     CMD_NDI_OBS, CMD_NDI_LSTR, CMD_NDI_PREVIEW,
+    CMD_SHOT_TAB = 480, CMD_SHOT_SENDER, CMD_SHOT_RECEIVER, CMD_SHOT_INPUT, CMD_SHOT_SAVE, CMD_SHOT_START,
+    CMD_SHOT_OPEN_DIR,
     CMD_WIZ_ADAPTER = 500
 };
 
@@ -151,6 +156,8 @@ static constexpr int kPhoneFields[] = {F_TARGET_IP, F_SENDER_PORT, F_CROP, F_QUA
 
 // ---------- 应用状态 ----------
 struct App {
+    bool screenshotOnly = false;
+    bool shotSender = false, shotReceiver = false, shotInput = false;
     HWND hwnd = nullptr;
     HANDLE hzboxProcess = nullptr;
     DWORD hzboxPid = 0;
@@ -439,6 +446,16 @@ static bool fieldValid(const FieldDef& f, const std::wstring& v) {
 }
 
 static void syncTextFromConfig(App& a) {
+    a.shotSender = a.ini.get("Screenshot", "sender", "0") == "1";
+    a.shotReceiver = a.ini.get("Screenshot", "receiver", "0") == "1";
+    a.shotInput = a.ini.get("Screenshot", "input_only", "0") == "1";
+    const auto shotDirectory = a.ini.get("Screenshot", "directory", "");
+    try {
+        a.text[F_SHOT_DIR] = screenshot::directoryPath(guiConfigPath(), shotDirectory).wstring();
+    } catch (const std::filesystem::filesystem_error&) {
+        a.text[F_SHOT_DIR] = utf8ToWide(shotDirectory);
+    }
+    a.text[F_SHOT_INTERVAL] = std::to_wstring(screenshot::readIntervalMs(a.ini));
     a.phoneMode = phoneModeFromConfig(a.cfg);
     a.ndiReceivePanel = !a.cfg.isSender() && a.cfg.receiverProtocol == "ndi";
     a.ndiSource = a.ini.get("Receiver", "ndi_source");
@@ -558,10 +575,12 @@ static void drawTabs(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     box(rt, a.brush.Get(), scaled(a, 0, 48, 1280, 44), C_SURFACE, 0);
     struct T { const wchar_t* name; int id; };
-    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"HzBox", CMD_HZBOX}, {L"设置", CMD_TAB_SET}};
-    for (int i = 0; i < 4; ++i) {
+    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"HzBox", CMD_HZBOX}, {L"截图", CMD_SHOT_TAB}, {L"设置", CMD_TAB_SET}};
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(tabs)); ++i) {
         D2D_RECT_F r = scaled(a, 20 + i * 110, 52, 100, 36);
-        bool sel = (i == 0 && a.tab == 0) || (i == 1 && a.tab == 1) || (i == 2 && a.hzboxProcess && !a.hzboxClosePending) || (i == 3 && a.tab == 2);
+        bool sel = (i == 0 && a.tab == 0) || (i == 1 && a.tab == 1) ||
+                   (i == 2 && a.hzboxProcess && !a.hzboxClosePending) || (i == 3 && a.tab == 3) ||
+                   (i == 4 && a.tab == 2);
         button(a, r, tabs[i].name, tabs[i].id, sel ? C_PRIMARY : C_SURFACE2, true, sel);
     }
 }
@@ -588,6 +607,51 @@ static void drawLogLine(App& a, const std::wstring& s, float x, float y, float w
              DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+static ConfigData selectedConfig(const App& a) {
+    ConfigData cfg = a.cfg;
+    if (cfg.isSender()) {
+        cfg.ndi = a.phoneMode == PhoneMode::Ndi;
+        cfg.udpDxjp = a.phoneMode == PhoneMode::Dxjp;
+        cfg.udpRawChunked = a.phoneMode == PhoneMode::Obs;
+        if (cfg.udpDxjp || cfg.udpRawChunked) {
+            cfg.senderProtocol = "udp";
+            cfg.targetIp = wideToUtf8(a.text.at(F_TARGET_IP));
+            cfg.port = _wtoi(a.text.at(F_SENDER_PORT).c_str());
+        } else if (a.phoneMode == PhoneMode::Standard && phoneModeFromConfig(a.cfg) != PhoneMode::Standard) {
+            cfg.senderProtocol = a.ini.get("Sender", "standard_protocol", cfg.senderProtocol);
+            cfg.targetIp = a.ini.get("Sender", "standard_target_ip", cfg.targetIp);
+            cfg.port = std::atoi(a.ini.get("Sender", "standard_port", std::to_string(cfg.port)).c_str());
+            cfg.quality = std::atoi(a.ini.get("Sender", "standard_quality", std::to_string(cfg.quality)).c_str());
+            cfg.udpRaw = std::atoi(a.ini.get("Sender", "standard_udp_raw", "0").c_str());
+        }
+    } else if (a.ndiReceivePanel) {
+        cfg.receiverProtocol = "ndi";
+    } else if (cfg.receiverProtocol == "ndi") {
+        cfg.receiverProtocol = a.ini.get("Receiver", "previous_protocol", "udp");
+    }
+    return cfg;
+}
+
+static std::wstring selectedModeLabel(const App& a, const ConfigData& cfg) {
+    if (cfg.isSender() && a.phoneMode != PhoneMode::Standard) return phoneModeLabel(a.phoneMode);
+    if (cfg.activeProtocol() == "ndi") return L"NDI";
+    if (cfg.activeProtocol() == "auto") return L"UDP + ETHER";
+    return cfg.activeProtocol() == "udp" ? L"UDP" : L"ETHER";
+}
+
+static void refreshSelectedDiagnostics(App& a) {
+    const auto cfg = selectedConfig(a);
+    refreshDiagnostics(a.diags, cfg, a.ini);
+    if (a.engine.running() && !cfg.isSender()) {
+        for (auto& d : a.diags) {
+            if (d.name != L"端口占用" || d.status == 3) continue;
+            d.status = 1;
+            d.why = L"接收引擎正在运行，端口可能由本程序监听。";
+            d.next = L"如需单独确认端口是否可绑定，请停止接收后重新检查。";
+        }
+    }
+}
+
 static void drawStatusBar(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     D2D_RECT_F bar = scaled(a, 0, 736, 1280, 64);
@@ -604,11 +668,12 @@ static void drawStatusBar(App& a) {
     std::wstring full = guiConfigPath();
     size_t slash = full.find_last_of(L"\\/");
     std::wstring file = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
+    const auto cfg = selectedConfig(a);
     std::wstring info = L"配置：" + file + L"  ·  " +
-        (a.cfg.isSender() ? L"发送" : L"接收") + L" · " +
-        ((a.cfg.isSender() && a.cfg.ndi) || a.ndiReceivePanel ? L"NDI" :
-            (a.cfg.activeProtocol() == "udp" ? L"UDP" : L"ETH") +
-            std::wstring(L" · 端口=") + std::to_wstring(a.cfg.isSender() ? a.cfg.port : a.cfg.listenPort));
+        (cfg.isSender() ? L"发送" : L"接收") + L" · " + selectedModeLabel(a, cfg);
+    if (a.screenshotOnly && a.engine.running()) info = L"配置：" + file + L"  ·  独立全屏截图";
+    else if (!(cfg.isSender() && cfg.ndi) && cfg.activeProtocol() != "ndi" && cfg.activeProtocol() != "ether")
+        info += L" · 端口=" + std::to_wstring(cfg.isSender() ? cfg.port : cfg.listenPort);
     if (a.engine.pid()) info += L"  ·  PID=" + std::to_wstring(a.engine.pid());
     if (a.exitCodeKnown) info += L"  ·  退出码=" + std::to_wstring(a.lastExitCode);
     drawText(rt, a.fSmall.Get(), a.brush.Get(), info, scaled(a, 20, 760, 930, 30), C_TEXT2,
@@ -621,16 +686,17 @@ static void drawStatusBar(App& a) {
 
 static void drawRunPage(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
+    const auto cfg = selectedConfig(a);
     // 顶部状态条
     D2D_RECT_F hdr = scaled(a, 20, 104, 1240, 68);
     card(a, hdr, L"");
-    std::wstring proto = a.cfg.activeProtocol() == "udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
+    std::wstring proto = selectedModeLabel(a, cfg);
     if (a.phoneMode != PhoneMode::Standard) proto = phoneModeLabel(a.phoneMode);
     if (a.ndiReceivePanel) proto = L"NDI";
     std::wstring role = a.cfg.isSender() ? L"发送端" : L"接收端";
     std::wstring peer = a.cfg.isSender()
-        ? (a.cfg.activeProtocol() == "udp" ? L"目标 " + utf8ToWide(a.cfg.targetIp)
-                                           : L"目标 MAC " + utf8ToWide(a.cfg.targetMac))
+        ? (cfg.activeProtocol() == "udp" ? L"目标 " + utf8ToWide(cfg.targetIp)
+                                         : L"目标 MAC " + utf8ToWide(cfg.targetMac))
         : L"监听 " + std::to_wstring(a.cfg.listenPort);
     if (a.phoneMode == PhoneMode::Ndi) peer = L"NDI 源名称：LanStream";
     if (a.ndiReceivePanel) peer = utf8ToWide(a.ndiSource);
@@ -649,7 +715,7 @@ static void drawRunPage(App& a) {
     //   底部 引擎日志 20,496,1240,232（全宽，状态栏之上）
     D2D_RECT_F conn = scaled(a, 20, 184, 616, 130);
     card(a, conn, L"连接信息");
-    std::wstring mode = a.cfg.activeProtocol() == "udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
+    std::wstring mode = selectedModeLabel(a, cfg);
     auto line = [&](int y, const std::wstring& k, const std::wstring& v) {
         lineText(a, a.fSmall.Get(), k, 38, static_cast<float>(y), C_TEXT2);
         lineText(a, a.fBody.Get(), v, 170, static_cast<float>(y), C_TEXT);
@@ -673,14 +739,14 @@ static void drawRunPage(App& a) {
         line(216, L"连接方式", mode);
         line(240, L"网卡", utf8ToWide(a.cfg.adapterGuid.empty() ? std::string("自动选择") : a.cfg.adapterGuid));
         line(264, a.cfg.isSender() ? L"目标" : L"监听",
-         a.cfg.isSender() ? (a.cfg.activeProtocol() == "udp" ? utf8ToWide(a.cfg.targetIp) : utf8ToWide(a.cfg.targetMac))
+         a.cfg.isSender() ? (cfg.activeProtocol() == "udp" ? utf8ToWide(cfg.targetIp) : utf8ToWide(cfg.targetMac))
                           : std::to_wstring(a.cfg.listenPort));
         line(288, L"分片", std::to_wstring(a.cfg.maxPayload) + L" 字节");
     }
 
     D2D_RECT_F stats = scaled(a, 20, 322, 616, 118);
     card(a, stats, L"运行统计");
-    double fps = a.engine.fps();
+    double fps = run ? a.engine.fps() : -1;
     std::wstring fpsText = fps >= 0 ? std::to_wstring(static_cast<int>(fps)) : L"—";
     lineText(a, a.fSmall.Get(), L"FPS", 38, 354, C_TEXT2);
     lineText(a, a.fBody.Get(), fpsText, 80, 354, C_DANGER_TEXT);
@@ -865,27 +931,43 @@ static void drawRunPage(App& a) {
     button(a, scaled(a, 1152, 680, 90, 32), L"目录", CMD_OPEN_LOGDIR, C_SURFACE2);
 }
 
+static const wchar_t* diagStatus(int status) {
+    switch (status) {
+    case 0: return L"通过";
+    case 1: return L"待确认";
+    case 2: return L"需修复";
+    default: return L"(可忽略)当前发射模式不调用";
+    }
+}
+
+static D2D1_COLOR_F diagColor(int status) {
+    if (status == 0) return C_SUCCESS_TEXT;
+    if (status == 1) return C_WARNING_TEXT;
+    if (status == 2) return C_DANGER_TEXT;
+    return C_TEXT2;
+}
+
 static void drawDiagPage(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     D2D_RECT_F list = scaled(a, 20, 104, 540, 644);
     card(a, list, L"检查项");
-    if (a.diags.empty()) refreshDiagnostics(a.diags, a.cfg, a.ini);
-    float y = list.top + 46;
+    lineText(a, a.fSmall.Get(), L"当前模式：" + selectedModeLabel(a, selectedConfig(a)),
+             38, 140, C_TEXT2);
+    button(a, scaled(a, 414, 129, 128, 30), L"重新检查", CMD_REFRESH_DIAG, C_SURFACE2);
+    int y = 173;
     for (size_t i = 0; i < a.diags.size(); ++i) {
-        D2D_RECT_F r = D2D1::RectF(list.left + 12, y, list.right - 12, y + 46);
+        D2D_RECT_F r = scaled(a, 32, y, 516, 38);
         bool sel = a.selectedDiag == static_cast<int>(i);
         if (sel) box(rt, a.brush.Get(), r, C_SELECT, 6);
         int id = CMD_DIAG_ITEM_BASE + static_cast<int>(i);
         reg(a, r, id, Kind::ListItem, true, sel);
-        D2D1_COLOR_F c = a.diags[i].status == 0 ? C_SUCCESS_TEXT :
-                     (a.diags[i].status == 1 ? C_WARNING_TEXT : C_DANGER_TEXT);
-        box(rt, a.brush.Get(), D2D1::RectF(r.left + 10, y + 18, r.left + 24, y + 32), c, 6);
+        D2D1_COLOR_F c = diagColor(a.diags[i].status);
+        box(rt, a.brush.Get(), scaled(a, 42, y + 14, 10, 10), c, 5);
         drawText(rt, a.fBody.Get(), a.brush.Get(), a.diags[i].name,
-                 D2D1::RectF(r.left + 34, y, r.right - 10, y + 46), C_TEXT);
-        std::wstring st = a.diags[i].status == 0 ? L"通过" : (a.diags[i].status == 1 ? L"警告" : L"失败");
-        drawText(rt, a.fSmall.Get(), a.brush.Get(), st,
-                 D2D1::RectF(r.right - 70, y, r.right - 12, y + 46), c, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        y += 50;
+                 scaled(a, 63, y, 265, 38), C_TEXT);
+        drawText(rt, a.fSmall.Get(), a.brush.Get(), diagStatus(a.diags[i].status),
+                 scaled(a, 330, y, 206, 38), c, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        y += 42;
     }
     D2D_RECT_F detail = scaled(a, 576, 104, 684, 644);
     card(a, detail, L"检查详情");
@@ -893,22 +975,27 @@ static void drawDiagPage(App& a) {
         size_t i = static_cast<size_t>(std::min(a.selectedDiag, static_cast<int>(a.diags.size()) - 1));
         const DiagResult& d = a.diags[i];
         lineText(a, a.fHead.Get(), d.name, detail.left / a.sx + 20, detail.top / a.sy + 44, C_TEXT);
-        D2D1_COLOR_F c = d.status == 0 ? C_SUCCESS_TEXT :
-                         (d.status == 1 ? C_WARNING_TEXT : C_DANGER_TEXT);
-        lineText(a, a.fBody.Get(),
-                 d.status == 0 ? L"结果：通过" : (d.status == 1 ? L"结果：警告" : L"结果：失败"),
-                 detail.left / a.sx + 20, detail.top / a.sy + 76, c);
-        lineText(a, a.fBody.Get(), L"为什么：" + d.why,
-                 detail.left / a.sx + 20, detail.top / a.sy + 116, C_TEXT);
-        lineText(a, a.fBody.Get(), L"下一步：" + d.next,
-                 detail.left / a.sx + 20, detail.top / a.sy + 180, C_TEXT);
-        lineText(a, a.fSmall.Get(), L"详情：" + (d.detail.empty() ? L"无" : d.detail),
-                 detail.left / a.sx + 20, detail.top / a.sy + 270, C_TEXT2);
+        lineText(a, a.fSmall.Get(), std::wstring(diagStatus(d.status)) +
+                 (d.status == 3 ? L"" : L" · 当前模式相关"),
+                 596, 180, diagColor(d.status));
+        auto section = [&](const wchar_t* label, const std::wstring& body, int top) {
+            lineText(a, a.fSmall.Get(), label, 596, static_cast<float>(top), C_PRIMARY_TEXT);
+            drawText(rt, a.fBody.Get(), a.brush.Get(), body, scaled(a, 596, top + 22, 635, 60),
+                     C_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        };
+        section(L"检查什么", d.purpose, 216);
+        section(L"检查结果", d.why, 310);
+        section(L"如何处理", d.next, 404);
+        if (!d.detail.empty()) section(L"技术详情", d.detail, 561);
         if (d.name == L"Npcap 驱动与服务") {
             button(a, scaled(a, 596, 500, 180, 46), L"点击下载Npcap", CMD_NPCAP_DOWNLOAD, C_PRIMARY);
             button(a, scaled(a, 792, 500, 180, 46), L"备用下载Npcap", CMD_NPCAP_BACKUP, C_SURFACE2);
         }
-        button(a, scaled(a, 596, 680, 200, 40), L"复制错误信息", CMD_COPY_DIAG, C_SURFACE2);
+        if (d.name == L"NDI 6 Runtime") {
+            button(a, scaled(a, 596, 500, 180, 46), L"点击下载NDI", CMD_NDI_DOWNLOAD, C_PRIMARY);
+            button(a, scaled(a, 792, 500, 180, 46), L"备用下载NDI", CMD_NDI_BACKUP, C_SURFACE2);
+        }
+        button(a, scaled(a, 596, 680, 200, 40), L"复制检查结果", CMD_COPY_DIAG, C_SURFACE2);
     }
 }
 
@@ -1238,6 +1325,41 @@ static void drawTutorial(App& a) {
     button(a, scaled(a, 888, 626, 180, 48), L"关闭教程", CMD_TUTORIAL_CLOSE, C_SURFACE2);
 }
 
+static void drawScreenshotPage(App& a) {
+    card(a, scaled(a, 20, 104, 1240, 610), L"后台截图");
+    const bool running = a.engine.running();
+    const bool desktop = running && a.screenshotOnly;
+    lineText(a, a.fBody.Get(), L"保存目录", 42, 151, C_TEXT);
+    lineText(a, a.fBody.Get(), L"截图间隔（毫秒）", 42, 229, C_TEXT);
+    if (!running) {
+        inputBox(a, scaled(a, 42, 180, 920, 34), F_SHOT_DIR, L"保存目录");
+        inputBox(a, scaled(a, 42, 257, 150, 34), F_SHOT_INTERVAL, L"截图间隔");
+    } else {
+        lineText(a, a.fBody.Get(), a.text[F_SHOT_DIR].empty() ? L"截图" : a.text[F_SHOT_DIR], 42, 185, C_TEXT2);
+        lineText(a, a.fBody.Get(), a.text[F_SHOT_INTERVAL], 42, 261, C_TEXT2);
+    }
+    const bool sender = a.cfg.isSender();
+    const bool enabled = sender ? a.shotSender : a.shotReceiver;
+    button(a, scaled(a, 42, 316, 222, 40),
+           std::wstring(sender ? L"发射时保存：" : L"接收时保存：") + (enabled ? L"开启" : L"关闭"),
+           sender ? CMD_SHOT_SENDER : CMD_SHOT_RECEIVER, enabled ? C_PRIMARY : C_SURFACE2, !running);
+    lineText(a, a.fSmall.Get(), sender ? L"将编码前的裁剪画面以 PNG 保存到本机。"
+                                      : L"将解码后的接收画面以 PNG 保存到本机。", 42, 373, C_TEXT2);
+    lineText(a, a.fHead.Get(), L"独立全屏截图", 42, 419, C_TEXT);
+    lineText(a, a.fSmall.Get(), L"原尺寸保存主显示器的 SDR 桌面。输入条件启用后，仅在有新鼠标或键盘活动时保存。", 42, 453, C_TEXT2);
+    button(a, scaled(a, 42, 491, 480, 40), a.shotInput ? L"当前模式：在有新输入的前提下，再根据间隔时间来保存。"
+                                                       : L"当前模式：只根据间隔时间来保存。",
+           CMD_SHOT_INPUT, a.shotInput ? C_PRIMARY : C_SURFACE2, !running);
+    button(a, scaled(a, 42, 568, 222, 42), L"保存截图设置", CMD_SHOT_SAVE, C_SURFACE2, !running);
+    button(a, scaled(a, 280, 568, 222, 42), desktop ? L"停止独立截图" : L"开始独立截图",
+           CMD_SHOT_START, desktop ? C_DANGER : C_PRIMARY, !running || desktop);
+    button(a, scaled(a, 518, 568, 178, 42), L"打开截图目录", CMD_SHOT_OPEN_DIR, C_SURFACE2);
+    button(a, scaled(a, 712, 568, 178, 42), L"打开日志目录", CMD_OPEN_LOGDIR, C_SURFACE2);
+    if (running)
+        lineText(a, a.fSmall.Get(), desktop ? L"正在后台截图。可最小化窗口。" : L"传输正在运行。停止后可修改截图设置。",
+                 42, 634, C_TEXT2);
+}
+
 static void render(App& a) {
     a.regions.clear();
     ID2D1RenderTarget* rt = a.rt.Get();
@@ -1247,6 +1369,7 @@ static void render(App& a) {
     drawTabs(a);
     if (a.tab == 0) drawRunPage(a);
     else if (a.tab == 1) drawDiagPage(a);
+    else if (a.tab == 3) drawScreenshotPage(a);
     else drawSettingsPage(a);
     drawStatusBar(a);
     if (a.wizardActive) drawWizard(a);
@@ -1449,6 +1572,13 @@ static bool savePhoneSettings(App& a, AppError& err) {
         return true;
 
     IniStore updated = a.ini;
+    if (usePhone && phoneModeFromConfig(a.cfg) == PhoneMode::Standard) {
+        updated.set("Sender", "standard_protocol", a.cfg.senderProtocol);
+        updated.set("Sender", "standard_target_ip", a.cfg.targetIp);
+        updated.set("Sender", "standard_port", std::to_string(a.cfg.port));
+        updated.set("Sender", "standard_quality", std::to_string(a.cfg.quality));
+        updated.set("Sender", "standard_udp_raw", std::to_string(a.cfg.udpRaw));
+    }
     if (usePhone) {
         for (int id : kPhoneFields) {
             if (ndi && id != F_CROP && id != F_FPS) continue;
@@ -1473,11 +1603,18 @@ static bool savePhoneSettings(App& a, AppError& err) {
         }
         updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
         updated.set("Sender", "fps", wideToUtf8(a.text[F_FPS]));
+    } else {
+        const auto cfg = selectedConfig(a);
+        updated.set("Sender", "protocol", cfg.senderProtocol);
+        updated.set("Sender", "target_ip", cfg.targetIp);
+        updated.set("Sender", "port", std::to_string(cfg.port));
+        updated.set("Sender", "quality", std::to_string(cfg.quality));
+        updated.set("Sender", "udp_raw", std::to_string(cfg.udpRaw));
     }
     const bool obs = a.phoneMode == PhoneMode::Obs;
     updated.set("Sender", "ndi", ndi ? "1" : "0");
     updated.set("Sender", "udp_dxjp", a.phoneMode == PhoneMode::Dxjp ? "1" : "0");
-    updated.set("Sender", "udp_raw", obs ? "1" : "0");
+    if (usePhone) updated.set("Sender", "udp_raw", obs ? "1" : "0");
     updated.set("Sender", "udp_raw_chunked", obs ? "1" : "0");
     if (!updated.save(err)) return false;
     a.ini = std::move(updated);
@@ -1532,6 +1669,7 @@ static bool saveNdiReceiverSettings(App& a, AppError& err) {
 }
 
 static void startEngine(App& a) {
+    a.screenshotOnly = false;
     AppError err;
     if (!a.ini.exists()) {
         err.what = L"找不到配置文件";
@@ -1589,6 +1727,7 @@ static void startEngine(App& a) {
     if (!a.engine.start(role, guiConfigPath(), err)) { showError(a, err); return; }
     a.engineStarted = true;
     a.engineExitHandled = false;
+    a.exitCodeKnown = false;
     InvalidateRect(a.hwnd, nullptr, FALSE);
 }
 
@@ -1627,13 +1766,42 @@ static void updateHzBox(App& a) {
     }
 }
 
+static bool saveScreenshotSettings(App& a, AppError& err) {
+    int intervalMs = 0;
+    const auto& folder = a.text[F_SHOT_DIR];
+    if (!parseInt(wideToUtf8(a.text[F_SHOT_INTERVAL]), 1, 86400000, intervalMs)) {
+        err = {L"截图间隔无效", L"间隔必须是 1 至 86400000 毫秒的整数。", L"修改截图间隔后重试。", L"", L"SHOT_INTERVAL"};
+        return false;
+    }
+    if (folder.find_first_of(L";#\"\r\n") != std::wstring::npos) {
+        err = {L"截图目录无效", L"目录包含配置文件无法保存的字符。", L"填写不含引号、分号或井号的目录。", L"", L"SHOT_DIRECTORY"};
+        return false;
+    }
+    IniStore updated = a.ini;
+    const auto directory = screenshot::directoryPath(guiConfigPath(), wideToUtf8(folder)).wstring();
+    updated.set("Screenshot", "directory", wideToUtf8(directory));
+    updated.set("Screenshot", "interval_ms", std::to_string(intervalMs));
+    updated.set("Screenshot", "sender", a.shotSender ? "1" : "0");
+    updated.set("Screenshot", "receiver", a.shotReceiver ? "1" : "0");
+    updated.set("Screenshot", "input_only", a.shotInput ? "1" : "0");
+    if (!updated.save(err)) return false;
+    a.ini = std::move(updated);
+    a.text[F_SHOT_DIR] = directory;
+    return true;
+}
+
 static void handleCommand(App& a, int id) {
     switch (id) {
+    case CMD_NDI_DOWNLOAD:
+    case CMD_NDI_BACKUP:
     case CMD_NPCAP_DOWNLOAD:
     case CMD_NPCAP_BACKUP: {
-        const wchar_t* url = id == CMD_NPCAP_DOWNLOAD ? L"https://share.feijipan.com/s/fmg0nEes" : L"https://yezi-jinn.lanzoub.com/ivxr54ip9iwh";
+        const wchar_t* url = id == CMD_NDI_DOWNLOAD ? L"https://share.feijipan.com/s/cjgb2ivG" :
+                             id == CMD_NDI_BACKUP ? L"https://yezi-jinn.lanzoub.com/ir7ZV4j39fvc" :
+                             id == CMD_NPCAP_DOWNLOAD ? L"https://share.feijipan.com/s/fmg0nEes" :
+                             L"https://yezi-jinn.lanzoub.com/ivxr54ip9iwh";
         auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(a.hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL));
-        if (result <= 32) showError(a, {L"无法打开下载页面", L"Windows 无法启动默认浏览器。", L"请检查默认浏览器设置后重试。", L"错误码=" + std::to_wstring(result), L"NPCAP_OPEN_FAILED"});
+        if (result <= 32) showError(a, {L"无法打开下载页面", L"Windows 无法启动默认浏览器。", L"请检查默认浏览器设置后重试。", L"错误码=" + std::to_wstring(result), L"DOWNLOAD_OPEN_FAILED"});
         break;
     }
     case CMD_AUTHOR: {
@@ -1665,9 +1833,47 @@ static void handleCommand(App& a, int id) {
         }
         break;
     }
-    case CMD_TAB_RUN: a.tab = 0; break;
-    case CMD_TAB_DIAG: a.tab = 1; refreshDiagnostics(a.diags, a.cfg, a.ini); break;
-    case CMD_TAB_SET: a.tab = 2; syncTextFromConfig(a); break;
+    case CMD_TAB_RUN:
+        a.tab = a.screenshotOnly && a.engine.running() ? 3 : 0;
+        break;
+    case CMD_SHOT_TAB: a.tab = 3; break;
+    case CMD_SHOT_OPEN_DIR: {
+        const auto folder = screenshot::directoryPath(guiConfigPath(), wideToUtf8(a.text[F_SHOT_DIR]));
+        std::error_code error;
+        std::filesystem::create_directories(folder, error);
+        if (error) {
+            showError(a, makeWin32Error(L"创建截图目录", static_cast<DWORD>(error.value()),
+                                        L"检查保存目录是否有效，并确认有写入权限。"));
+            break;
+        }
+        const auto result = reinterpret_cast<INT_PTR>(
+            ShellExecuteW(a.hwnd, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32)
+            showError(a, {L"无法打开截图目录", L"Windows 未能打开文件夹。",
+                          L"核对目录及访问权限后重试。", folder.wstring(), L"SHOT_OPEN_DIRECTORY"});
+        break;
+    }
+    case CMD_SHOT_SENDER: if (!a.engine.running()) a.shotSender = !a.shotSender; break;
+    case CMD_SHOT_RECEIVER: if (!a.engine.running()) a.shotReceiver = !a.shotReceiver; break;
+    case CMD_SHOT_INPUT: if (!a.engine.running()) a.shotInput = !a.shotInput; break;
+    case CMD_SHOT_SAVE:
+    case CMD_SHOT_START: {
+        if (a.engine.running()) {
+            if (id == CMD_SHOT_START && a.screenshotOnly) stopEngine(a);
+            break;
+        }
+        AppError err;
+        if (!saveScreenshotSettings(a, err)) { showError(a, err); break; }
+        if (id == CMD_SHOT_SAVE) { setNotice(a, L"已保存截图设置"); break; }
+        if (!a.engine.start(L"screenshot", guiConfigPath(), err)) { showError(a, err); break; }
+        a.screenshotOnly = true;
+        a.engineStarted = true;
+        a.engineExitHandled = false;
+        a.exitCodeKnown = false;
+        break;
+    }
+    case CMD_TAB_DIAG: a.tab = 1; refreshSelectedDiagnostics(a); break;
+    case CMD_TAB_SET: a.tab = 2; break;
     case CMD_CLOSE_ERROR: a.errorModal = false; a.lastError.clear(); break;
     case CMD_CLOSE_INFO:
         a.infoModal = false; a.infoTitle.clear(); a.infoBody.clear();
@@ -1708,15 +1914,16 @@ static void handleCommand(App& a, int id) {
     }
     case CMD_PHONE_DXJP:
     case CMD_PHONE_OBS:
+        if (a.engine.running()) break;
         if (a.phoneMode == PhoneMode::Standard && a.cfg.senderProtocol != "udp")
             a.text[F_SENDER_PORT] = L"12345";
         a.phoneMode = id == CMD_PHONE_DXJP ? PhoneMode::Dxjp : PhoneMode::Obs;
         break;
     case CMD_PHONE_STANDARD:
-        a.phoneMode = PhoneMode::Standard;
+        if (!a.engine.running()) a.phoneMode = PhoneMode::Standard;
         break;
     case CMD_NDI:
-        a.phoneMode = PhoneMode::Ndi;
+        if (!a.engine.running()) a.phoneMode = PhoneMode::Ndi;
         break;
     case CMD_START: if (a.engine.running()) stopEngine(a); else startEngine(a); break;
     case CMD_NDI_RECEIVE:
@@ -1844,14 +2051,14 @@ static void handleCommand(App& a, int id) {
         if (!openFolder(dir, &e)) showError(a, e);
         break;
     }
-    case CMD_REFRESH_DIAG: refreshDiagnostics(a.diags, a.cfg, a.ini); break;
+    case CMD_REFRESH_DIAG: refreshSelectedDiagnostics(a); break;
     case CMD_COPY_DIAG: {
         if (!a.diags.empty()) {
             size_t i = static_cast<size_t>(std::min(a.selectedDiag, static_cast<int>(a.diags.size()) - 1));
             const DiagResult& d = a.diags[i];
             std::wstring txt = L"检查项：" + d.name + L"\n" +
-                (d.status == 0 ? L"结果：通过\n" : (d.status == 1 ? L"结果：警告\n" : L"结果：失败\n")) +
-                L"为什么：" + d.why + L"\n下一步：" + d.next + L"\n详情：" + d.detail;
+                L"状态：" + diagStatus(d.status) + L"\n检查什么：" + d.purpose +
+                L"\n检查结果：" + d.why + L"\n如何处理：" + d.next + L"\n技术详情：" + d.detail;
             AppError e;
             if (!copyToClipboard(txt, &e)) showError(a, e);
         }
@@ -2266,6 +2473,11 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
     }
     // 引擎分派早于任何 GUI 初始化，参数错误写入引擎日志。
     if (hasEngine) {
+        if (!config.empty() && role == L"screenshot") {
+            SetConsoleOutputCP(CP_UTF8);
+            std::setvbuf(stdout, nullptr, _IONBF, 0);
+            return screenshot::runDesktop(config);
+        }
         if (!config.empty() && role == L"sender") {
             setSenderConfigPath(config);
             return runSender(0, nullptr);

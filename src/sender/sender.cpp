@@ -60,6 +60,7 @@
 using Microsoft::WRL::ComPtr;
 
 #include "ndi_sender.h"
+#include "../common/screenshot.h"
 
 namespace {
 
@@ -634,6 +635,7 @@ private:
 };
 
 struct App {
+    screenshot::Writer screenshots;
     Config cfg;
     std::array<uint8_t, 6> srcMac{};
     std::array<uint8_t, 6> dstMac{};
@@ -800,6 +802,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
         }
 
         auto t0 = std::chrono::steady_clock::now();
+        app.screenshots.sample(task.bgra.data(), task.w, task.h, task.pitch);
         if (app.cfg.ndi) {
             const uint64_t sendStart = steadyUs();
             app.ndi.send(task.bgra.data(), task.w, task.h, task.pitch,
@@ -1497,6 +1500,7 @@ int runSender(int argc, char* argv[]) {
 
     try {
         app.cfg = loadConfig();
+        app.screenshots.start(screenshot::settings(g_configPathW, "sender"), L"发送");
         const bool isUdp = app.cfg.isUdp();
         std::printf("[信息] 协议=%s\n", app.cfg.ndi ? "NDI High Bandwidth" :
                     isUdp ? "UDP(WiFi/路由器可用)" : "ETHER(需Npcap/网线直连)");

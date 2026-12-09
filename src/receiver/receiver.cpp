@@ -29,6 +29,7 @@
 
 #include <turbojpeg.h>
 #include "../common/ndi_receive.h"
+#include "../common/screenshot.h"
 
 #include "..\common\protocol.h"
 #include "..\common\errors.h"
@@ -441,6 +442,7 @@ static std::string select_adapter(Npcap& np, const std::string& configured) {
 // 共享内存
 // ---------------------------------------------------------------------------
 struct Shm {
+    screenshot::Writer screenshots;
     HANDLE writer = nullptr;
     HANDLE map = nullptr;
     HANDLE event = nullptr;
@@ -562,6 +564,7 @@ struct Shm {
         // InterlockedExchange 兼具全屏障：tjDecompress2 已完成像素写入，后发布槽位
         InterlockedExchange(&hdr->write_index, static_cast<long>(next));
         if (event) SetEvent(event);
+        screenshots.sample(shm_slot(base, next), width, height, width * 4);
     }
 
     ~Shm() {
@@ -930,6 +933,7 @@ static int runNdiReceiver(const Config& cfg) {
         return 1;
     }
     Shm shm;
+    shm.screenshots.start(screenshot::settings(configPathToWide(cfg.config_path), "receiver"), L"接收");
     if (!shm.create(cfg.crop, cfg.crop)) return 5;
     UdpForward forward;
     forward.lstr = cfg.forward_lstr;
@@ -1221,6 +1225,7 @@ int runReceiver(int argc, char* argv[]) {
 
     // ---------- 共享内存 / 解码器（两路共用） ----------
     Shm shm;
+    shm.screenshots.start(screenshot::settings(configPathToWide(cfg.config_path), "receiver"), L"接收");
     if (!shm.create(cfg.crop, cfg.crop)) {
         if (pcap) np->close(pcap);
         WSACleanup();
