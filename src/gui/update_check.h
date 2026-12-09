@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdlib>
+#include <iterator>
+#include <string_view>
 #include <regex>
 #include <string>
 
@@ -36,13 +38,17 @@ inline std::string fetchUpdatePage(const wchar_t* host, const wchar_t* path) {
         if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
             status == 200) {
-            DWORD available = 0;
-            while (body.size() < 4 * 1024 * 1024 && WinHttpQueryDataAvailable(request, &available) && available) {
-                std::string chunk(available, '\0');
+            constexpr size_t maxBytes = 4 * 1024 * 1024;
+            char chunk[16384];
+            for (;;) {
                 DWORD read = 0;
-                if (!WinHttpReadData(request, chunk.data(), available, &read) || !read) break;
-                chunk.resize(read);
-                body += chunk;
+                if (!WinHttpReadData(request, chunk, sizeof(chunk), &read) ||
+                    read > maxBytes - body.size()) {
+                    body.clear();
+                    break;
+                }
+                if (!read) break;
+                body.append(chunk, read);
             }
         }
     }
@@ -52,14 +58,49 @@ inline std::string fetchUpdatePage(const wchar_t* host, const wchar_t* path) {
     return body;
 }
 
+inline int dateTag(std::string_view tag) {
+    if (tag.size() != 8 || tag.find_first_not_of("0123456789") != tag.npos) return 0;
+    int value = 0;
+    for (char digit : tag) value = value * 10 + digit - '0';
+    const int year = value / 10000;
+    const int month = value / 100 % 100;
+    const int day = value % 100;
+    constexpr int days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (year < 1000 || month < 1 || month > 12 || day < 1) return 0;
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    return day <= days[month - 1] + (month == 2 && leap) ? value : 0;
+}
+
 inline int latestTag(const std::string& body, bool gitee) {
-    const std::regex pattern(gitee ? R"rx("name"\s*:\s*"([0-9]{6,8})")rx" :
-        R"rx(yezijinn/lanstream/(?:tree|releases/tag)/([0-9]{6,8})(?:["'<>?#/\s]|$))rx",
-        std::regex::icase);
+    static const std::regex html(
+        R"rx(yezijinn/lanstream/(?:tree|releases/tag)/([0-9]{8})(?:["'<>?#/\s]|$))rx", std::regex::icase);
+    static const std::regex json(R"rx("(?:[^"\\]|\\.)*"|[{}\[\]:,])rx");
     int latest = 0;
-    for (std::sregex_iterator it(body.begin(), body.end(), pattern), end; it != end; ++it)
-        latest = std::max(latest, std::stoi((*it)[1].str()));
-    return latest;
+    if (!gitee) {
+        for (std::sregex_iterator it(body.begin(), body.end(), html), end; it != end; ++it)
+            latest = std::max(latest, dateTag((*it)[1].str()));
+        return latest;
+    }
+    const auto first = body.find_first_not_of(" \r\n\t");
+    const auto last = body.find_last_not_of(" \r\n\t");
+    if (first == body.npos || body[first] != '[' || body[last] != ']') return 0;
+    int depth = 0;
+    char previous = 0;
+    for (std::sregex_iterator it(body.begin(), body.end(), json), end; it != end; ++it) {
+        const auto token = it->str();
+        if (token == "[" || token == "{") ++depth;
+        else if (token == "]" || token == "}") --depth;
+        else if (depth == 2 && (previous == '{' || previous == ',') && token == "\"name\"") {
+            auto value = std::next(it);
+            if (value != end && value->str() == ":" && ++value != end) {
+                const auto quoted = value->str();
+                if (quoted.size() == 10 && quoted.front() == '"' && quoted.back() == '"')
+                    latest = std::max(latest, dateTag(std::string_view(quoted).substr(1, 8)));
+            }
+        }
+        previous = token.front();
+    }
+    return depth == 0 ? latest : 0;
 }
 
 inline UpdateResult checkUpdates() {

@@ -28,6 +28,7 @@
 #pragma comment(lib, "iphlpapi.lib")
 
 #include <turbojpeg.h>
+#include "../common/ndi_receive.h"
 
 #include "..\common\protocol.h"
 #include "..\common\errors.h"
@@ -45,15 +46,18 @@
 #include "..\common\errors.h"
 
 #include <atomic>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <climits>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
 #include <share.h>
 #include <string>
 #include <thread>
@@ -171,6 +175,10 @@ struct Config {
     std::string forward_ip;
     int         forward_port = 0;
     bool        forward_obs = false;
+    bool        forward_lstr = false;
+    bool        ndi = false;
+    std::string ndiSource;
+    int         quality = 95;
     int         crop = 640;
     ProtoMode   protocol = ProtoMode::Ether;  // 缺省 ETHER：旧 config 无 protocol 仍按 ETHER
     uint16_t    listen_port = ether_stream::kDefaultPort;
@@ -279,9 +287,10 @@ static Config load_config(int argc, char* argv[]) {
     for (char& ch : proto) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     if (proto == "udp") c.protocol = ProtoMode::Udp;
     else if (proto == "auto") c.protocol = ProtoMode::Auto;
+    else if (proto == "ndi") c.ndi = true;
     else if (proto != "ether") {
         es::err::config(c.config_path.c_str(), "Receiver", "protocol", proto.c_str(),
-                        "auto|ether|udp（留空=ether）",
+                        "auto|ether|udp|ndi（留空=ether）",
                         "回控制面板【1 配置向导】重选连接方式；或直接改 config.ini。");
     }
     std::string sportListen = iniGet("Receiver", {"listen_port", "ListenPort"}, "4456");
@@ -290,12 +299,15 @@ static Config load_config(int argc, char* argv[]) {
                  static_cast<int>(ether_stream::kDefaultPort), 1, 65535));
     c.forward_ip   = iniGet("Receiver", {"udp_forward_ip", "UdpForwardIp"}, "");
     const std::string forwardFormat = iniGet("Receiver", {"udp_forward_format"}, "jpeg");
-    if (forwardFormat != "jpeg" && forwardFormat != "obs") {
+    if (forwardFormat != "jpeg" && forwardFormat != "obs" && forwardFormat != "lstr") {
         es::err::config(c.config_path.c_str(), "Receiver", "udp_forward_format", forwardFormat.c_str(),
-                        "jpeg 或 obs", "在配置文件中将 udp_forward_format 改为 jpeg 或 obs 后重启。");
+                        "jpeg、obs 或 lstr", "修改 udp_forward_format 后重启。");
         c.forward_ip.clear();
     }
     c.forward_obs = forwardFormat == "obs";
+    c.forward_lstr = forwardFormat == "lstr";
+    c.ndiSource = iniGet("Receiver", {"ndi_source"}, "");
+    c.quality = parseInt("Sender", "quality", iniGet("Sender", {"quality"}, "95"), 95, 1, 100);
     std::string sport = iniGet("Receiver", {"udp_forward_port", "UdpForwardPort"}, "");
     std::string scrop = iniGet("Sender", {"crop", "Crop"}, "640");
     c.forward_port = sport.empty()
@@ -573,10 +585,15 @@ struct UdpForward {
     std::string targetIp;
     int targetPort = 0;
     bool obs = false;
+    bool lstr = false;
+    bool obsBatch = false;
+    static constexpr DWORD kObsPacketSize = 1024;
+    uint32_t sequence = 0;
     es::err::RateState failRate;
     es::err::RateState sizeRate;
 
-    bool init(const std::string& ip, int port, bool useObs, const std::string& configPath) {
+    bool init(const std::string& ip, int port, bool useObs, const std::string& configPath,
+              bool batchObs = false) {
         const std::string& cfg_path_hint = configPath;
         if (ip.empty() || port <= 0) return false;
         WSADATA wsa_data{};
@@ -606,15 +623,71 @@ struct UdpForward {
         targetIp = ip;
         targetPort = port;
         obs = useObs;
+        if (obs && batchObs) {
+            // Keep local OBS consumers on individual datagrams. A segmented
+            // burst can overrun their socket buffers even when send succeeds.
+            const bool loopback = (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
+            obsBatch = !loopback && WSASetUdpSendMessageSize(sock, kObsPacketSize) == 0;
+            std::printf("[信息] OBS UDP 发送：%s。\n", obsBatch ? "系统批量分包" : "逐包兼容发送");
+        }
         std::printf("[信息] UDP 转发已启用：%s:%d，格式=%s\n", ip.c_str(), port,
-                    obs ? "OBS UDP（固定 1024B，末包补零）" : "单包 JPEG");
+                    obs ? "OBS UDP（固定 1024B，末包补零）" : lstr ? "常规 UDP（LSTR）" : "单包 JPEG");
         return true;
     }
     void send(const unsigned char* data, size_t len) {
         if (sock == INVALID_SOCKET || len == 0) return;
+        if (lstr) {
+            std::lock_guard<std::mutex> lock(obsMutex);
+            constexpr size_t payload = ether_stream::kDefaultMaxPayload;
+            const size_t fragments = (len + payload - 1) / payload;
+            if (fragments > 4096) {
+                es::err::logRate(sizeRate, "[警告] LSTR 转发帧过大。请降低裁剪或 JPEG 质量。");
+                return;
+            }
+            unsigned char packet[sizeof(ether_stream::FrameHeader) + payload];
+            const uint32_t seq = ++sequence;
+            for (size_t index = 0; index < fragments; ++index) {
+                const auto count = std::min(payload, len - index * payload);
+                const ether_stream::FrameHeader header{ether_stream::kFrameMagic, seq,
+                    static_cast<uint16_t>(index), static_cast<uint16_t>(fragments),
+                    static_cast<uint32_t>(len), static_cast<uint32_t>(count)};
+                std::memcpy(packet, &header, sizeof(header));
+                std::memcpy(packet + sizeof(header), data + index * payload, count);
+                if (!sendPacket(packet, sizeof(header) + count)) return;
+            }
+            return;
+        }
         if (obs) {
             std::lock_guard<std::mutex> lock(obsMutex);
-            constexpr size_t packetSize = 1024;
+            constexpr size_t packetSize = kObsPacketSize;
+            constexpr size_t maxBatch = 63 * packetSize;
+            if (obsBatch) {
+                const std::array<char, packetSize> zeros{};
+                size_t offset = 0;
+                while (offset < len) {
+                    const size_t count = std::min(maxBatch, len - offset);
+                    const auto padding = (packetSize - count % packetSize) % packetSize;
+                    WSABUF buffers[]{
+                        {static_cast<ULONG>(count), reinterpret_cast<char*>(const_cast<unsigned char*>(data + offset))},
+                        {static_cast<ULONG>(padding), const_cast<char*>(zeros.data())}
+                    };
+                    DWORD sent = 0;
+                    if (WSASendTo(sock, buffers, padding ? 2 : 1, &sent, 0,
+                                  reinterpret_cast<const sockaddr*>(&addr), sizeof(addr), nullptr, nullptr) != 0) {
+                        // Resume from the first unsent datagram after disabling segmentation.
+                        if (WSASetUdpSendMessageSize(sock, 0) != 0) {
+                            logSendError(WSAGetLastError());
+                            return;
+                        }
+                        obsBatch = false;
+                        std::printf("[信息] OBS UDP 批量发送不可用，已切换到逐包发送。\n");
+                        break;
+                    }
+                    offset += count;
+                }
+                data += offset;
+                len -= offset;
+            }
             for (size_t offset = 0; offset < len; offset += packetSize) {
                 const size_t count = std::min(packetSize, len - offset);
                 if (count == packetSize) {
@@ -641,15 +714,17 @@ struct UdpForward {
                               static_cast<int>(len), 0,
                               reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
         if (rc == SOCKET_ERROR) {
-            const int err = WSAGetLastError();
-            es::err::logRate(failRate,
+            logSendError(WSAGetLastError());
+            return false;
+        }
+        return true;
+    }
+    void logSendError(int err) {
+        es::err::logRate(failRate,
                 "[警告] UDP 转发失败：目标=%s:%d WSA错误=%d 系统含义=%s；"
                 "下一步=检查目标 IP/端口/防火墙，或留空 udp_forward_ip 关闭转发。",
                 targetIp.c_str(), targetPort, err,
                 es::err::win32Reason(static_cast<DWORD>(err)).c_str());
-            return false;
-        }
-        return true;
     }
     std::mutex obsMutex;
     ~UdpForward() {
@@ -818,6 +893,193 @@ static void udpThreadMain(UdpThreadCtx& ctx) {
 // ---------------------------------------------------------------------------
 // 主流程：protocol=ether/udp/auto
 // ---------------------------------------------------------------------------
+static const uint8_t* ndiCropOrigin(const NdiReceive::Frame& frame, int width, int height) {
+    return frame.data + static_cast<size_t>((frame.height - height) / 2) * frame.stride +
+           (frame.width - width) / 2 * 4;
+}
+
+static void copyNdiCrop(const NdiReceive::Frame& frame, uint8_t* dst, int crop) {
+    const int width = std::min(crop, frame.width);
+    const int height = std::min(crop, frame.height);
+    const int pitch = crop * 4;
+    if (width != crop || height != crop)
+        std::memset(dst, 0, static_cast<size_t>(pitch) * crop);
+    const auto* src = ndiCropOrigin(frame, width, height);
+    auto* row = dst + static_cast<size_t>((crop - height) / 2) * pitch + (crop - width) / 2 * 4;
+    if (pitch == frame.stride && pitch == width * 4) {
+        std::memcpy(row, src, static_cast<size_t>(pitch) * height);
+        return;
+    }
+    for (int y = 0; y < height; ++y)
+        std::memcpy(row + static_cast<size_t>(y) * pitch,
+                    src + static_cast<size_t>(y) * frame.stride, static_cast<size_t>(width) * 4);
+}
+
+static int runNdiReceiver(const Config& cfg) {
+    if (cfg.ndiSource.empty()) {
+        std::printf("[错误] 未选择 NDI 源。请在接收页搜索并选择画面源。\n");
+        return 1;
+    }
+    NdiReceive ndi;
+    if (!ndi.open()) {
+        std::printf("[错误] %s\n", ndi.error().c_str());
+        return 1;
+    }
+    if (!ndi.connect(cfg.ndiSource)) {
+        std::printf("[错误] 找不到或无法连接 NDI 源：%s。请确认源在线并刷新列表。\n", cfg.ndiSource.c_str());
+        return 1;
+    }
+    Shm shm;
+    if (!shm.create(cfg.crop, cfg.crop)) return 5;
+    UdpForward forward;
+    forward.lstr = cfg.forward_lstr;
+    const bool forwarding = !cfg.forward_ip.empty() &&
+        forward.init(cfg.forward_ip, cfg.forward_port, cfg.forward_obs, cfg.config_path, true);
+    if (!cfg.forward_ip.empty() && !forwarding) return 8;
+    auto encoder = std::unique_ptr<void, decltype(&tjDestroy)>(forwarding ? tjInitCompress() : nullptr, tjDestroy);
+    if (forwarding && !encoder) {
+        std::printf("[错误] 无法初始化 NDI 转发的 JPEG 编码器。下一步：关闭占用系统资源的程序后重试。\n");
+        return 6;
+    }
+    const auto capacity = tjBufSize(cfg.crop, cfg.crop, TJSAMP_420);
+    const int pitch = cfg.crop * 4;
+    std::mutex mailboxMutex;
+    std::condition_variable mailboxReady;
+    std::condition_variable reportReady;
+    std::optional<NdiReceive::Frame> pending;
+    bool closing = false;
+    std::atomic<unsigned> received{0};
+    std::atomic<unsigned> forwarded{0};
+    std::atomic<unsigned> replaced{0};
+    std::thread worker;
+    // At most one outstanding frame waits for the encoder. Keeping the SDK frame
+    // alive lets TurboJPEG read a centered crop directly in the usual case.
+    std::vector<unsigned char> jpeg(forwarding ? capacity : 0ul);
+    std::vector<unsigned char> padded(forwarding ? static_cast<size_t>(pitch) * cfg.crop : 0u);
+    if (forwarding) {
+        try {
+            worker = std::thread([&] {
+                es::err::RateState encodeErrors;
+                for (;;) {
+                    NdiReceive::Frame frame;
+                    {
+                        std::unique_lock<std::mutex> lock(mailboxMutex);
+                        mailboxReady.wait(lock, [&] { return closing || pending.has_value(); });
+                        if (closing) break;
+                        frame = *pending;
+                        pending.reset();
+                    }
+                    const uint8_t* source;
+                    int stride;
+                    if (frame.width >= cfg.crop && frame.height >= cfg.crop) {
+                        source = ndiCropOrigin(frame, cfg.crop, cfg.crop);
+                        stride = frame.stride;
+                    } else {
+                        copyNdiCrop(frame, padded.data(), cfg.crop);
+                        source = padded.data();
+                        stride = pitch;
+                    }
+                    unsigned char* out = jpeg.data();
+                    unsigned long len = capacity;
+                    const int result = tjCompress2(encoder.get(), source, cfg.crop, stride, cfg.crop,
+                        TJPF_BGRA, &out, &len, TJSAMP_420, cfg.quality, TJFLAG_NOREALLOC);
+                    ndi.release(frame);
+                    if (result == 0) {
+                        forward.send(out, len);
+                        forwarded.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        es::err::logRate(encodeErrors, "[错误] NDI 转发 JPEG 编码失败：%s",
+                                         tjGetErrorStr2(encoder.get()));
+                    }
+                }
+            });
+        } catch (const std::system_error& error) {
+            std::printf("[错误] 无法启动 NDI 转发线程（错误码 %d）。下一步：关闭占用系统资源的程序后重试。\n",
+                        error.code().value());
+            return 6;
+        }
+    }
+    // Redirected stdout can block while NDI queues only a few video frames.
+    // Sample the counters on a separate thread so reporting cannot hold up capture.
+    std::thread reporter;
+    try {
+        reporter = std::thread([&] {
+            uint64_t lastReport = now_ms();
+            std::unique_lock<std::mutex> lock(mailboxMutex);
+            while (!reportReady.wait_for(lock, std::chrono::seconds(2), [&] { return closing; })) {
+                lock.unlock();
+                const uint64_t now = now_ms();
+                const double seconds = static_cast<double>(now - lastReport) / 1000.0;
+                const auto count = received.exchange(0, std::memory_order_relaxed);
+                const auto encoded = forwarded.exchange(0, std::memory_order_relaxed);
+                const auto skipped = replaced.exchange(0, std::memory_order_relaxed);
+                std::printf("[统计] fps=%.1f NDI接收=%u 转发编码=%u 转发队列替换=%u\n",
+                            count / seconds, count, encoded, skipped);
+                lastReport = now;
+                lock.lock();
+            }
+        });
+    } catch (const std::system_error& error) {
+        std::printf("[警告] 无法启动 NDI 统计线程（错误码 %d），画面接收仍可用。\n",
+                    error.code().value());
+    }
+    uint32_t seq = 0;
+    uint64_t lastFrame = now_ms();
+    bool stalled = false;
+    SetConsoleCtrlHandler(ctrl_handler, TRUE);
+    std::printf("[接收端] NDI 源：%s\n", cfg.ndiSource.c_str());
+    while (!g_stop.load()) {
+        NdiReceive::Frame frame{};
+        if (ndi.capture(frame)) {
+            if (frame.data && frame.width > 0 && frame.height > 0 &&
+                frame.width <= frame.stride / 4 &&
+                (frame.fourcc == 0x41524742 || frame.fourcc == 0x58524742)) {
+                lastFrame = now_ms();
+                if (stalled) std::printf("[信息] NDI 画面已恢复。\n");
+                stalled = false;
+                const int slot = shm.next_slot_index();
+                copyNdiCrop(frame, shm_slot(shm.base, slot), cfg.crop);
+                shm.publish(slot, ++seq);
+                received.fetch_add(1, std::memory_order_relaxed);
+                if (forwarding) {
+                    std::optional<NdiReceive::Frame> stale;
+                    {
+                        std::lock_guard<std::mutex> lock(mailboxMutex);
+                        stale = std::exchange(pending, frame);
+                    }
+                    mailboxReady.notify_one();
+                    if (stale) {
+                        ndi.release(*stale);
+                        replaced.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    ndi.release(frame);
+                }
+            } else {
+                ndi.release(frame);
+            }
+        }
+        const uint64_t now = now_ms();
+        if (!stalled && now - lastFrame >= 3000) {
+            stalled = true;
+            std::printf("[警告] NDI 已超过 3 秒未收到画面。请检查发送端与防火墙。\n");
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mailboxMutex);
+        closing = true;
+    }
+    reportReady.notify_one();
+    mailboxReady.notify_one();
+    if (worker.joinable()) {
+        worker.join();
+        if (pending) ndi.release(*pending);
+    }
+    if (reporter.joinable()) reporter.join();
+    SetConsoleCtrlHandler(ctrl_handler, FALSE);
+    return 0;
+}
+
 int runReceiver(int argc, char* argv[]) {
     (void)argc; (void)argv;
     SetConsoleOutputCP(CP_UTF8);
@@ -839,6 +1101,7 @@ int runReceiver(int argc, char* argv[]) {
         std::printf("[接收端] 配置不可用，已退出（退出码 1）。\n");
         return 1;
     }
+    if (cfg.ndi) return runNdiReceiver(cfg);
     const bool etherOn = cfg.protocol == ProtoMode::Ether || cfg.protocol == ProtoMode::Auto;
     const bool udpOn = cfg.protocol == ProtoMode::Udp || cfg.protocol == ProtoMode::Auto;
     const char* protoName = cfg.protocol == ProtoMode::Udp ? "UDP"
@@ -964,6 +1227,7 @@ int runReceiver(int argc, char* argv[]) {
         return 5;
     }
     UdpForward fwd;
+    fwd.lstr = cfg.forward_lstr;
     fwd.init(cfg.forward_ip, cfg.forward_port, cfg.forward_obs, cfg.config_path);
     tjhandle dec = tjInitDecompress();
     if (!dec) {

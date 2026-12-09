@@ -1,6 +1,7 @@
 // gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
 #include "gui.h"
 #include "../common/protocol.h"
+#include "../common/ndi_receive.h"
 #include "update_check.h"
 
 #include <d2d1.h>
@@ -98,13 +99,16 @@ enum {
     CMD_CLOSE_ERROR, CMD_COPY_ERROR, CMD_CLOSE_INFO,
     CMD_TUTORIAL = 200, CMD_TUTORIAL_CLOSE, CMD_TUTORIAL_TOPIC,
     CMD_NPCAP_DOWNLOAD = 220, CMD_NPCAP_BACKUP, CMD_CHECK_UPDATE, CMD_UPDATE_OPEN,
-    CMD_YUNMENG_METHOD = 230,
+    CMD_YUNMENG_METHOD = 230, CMD_NDI_TUTORIAL_METHOD = 234,
     CMD_DIAG_ITEM_BASE = 300, CMD_ROLE_SENDER = 400, CMD_ROLE_RECEIVER,
     CMD_PROTO_ETHER, CMD_PROTO_UDP,
     // 网卡行用 CMD_WIZ_ADAPTER+i；旧值 119 与 CMD_CLOSE_ERROR/COPY/CLOSE_INFO
     // 连续，第 2/3/4 行会被这些 case 吞掉。移到独立区段避免 ID 冲突。
     CMD_LOG_SCROLL = 405,   // 日志横向滚动条（拖动）
     CMD_HZBOX = 458, CMD_AUTHOR, CMD_PHONE_DXJP = 460, CMD_PHONE_OBS, CMD_PHONE_STANDARD,
+    CMD_NDI,
+    CMD_NDI_RECEIVE = 470, CMD_NDI_SEARCH, CMD_NDI_PREV, CMD_NDI_NEXT,
+    CMD_NDI_OBS, CMD_NDI_LSTR, CMD_NDI_PREVIEW,
     CMD_WIZ_ADAPTER = 500
 };
 
@@ -127,16 +131,19 @@ static FieldDef g_fields[] = {
     {F_FWD_PORT, L"转发端口", L"0-65535", 0, 65535},
 };
 
-enum class PhoneMode { Standard, Dxjp, Obs };
+enum class PhoneMode { Standard, Dxjp, Obs, Ndi };
 
 static PhoneMode phoneModeFromConfig(const ConfigData& cfg) {
-    if (!cfg.isSender() || cfg.senderProtocol != "udp") return PhoneMode::Standard;
+    if (!cfg.isSender()) return PhoneMode::Standard;
+    if (cfg.ndi) return PhoneMode::Ndi;
+    if (cfg.senderProtocol != "udp") return PhoneMode::Standard;
     if (cfg.udpDxjp) return PhoneMode::Dxjp;
     if (cfg.udpRaw == 1 && cfg.udpRawChunked) return PhoneMode::Obs;
     return PhoneMode::Standard;
 }
 
 static const wchar_t* phoneModeLabel(PhoneMode mode) {
+    if (mode == PhoneMode::Ndi) return L"NDI High Bandwidth";
     return mode == PhoneMode::Dxjp ? L"专用 UDP（DXJP）" : L"OBS UDP";
 }
 
@@ -160,6 +167,12 @@ struct App {
 
     int tab = 0;
     PhoneMode phoneMode = PhoneMode::Standard;
+    bool ndiReceivePanel = false;
+    bool ndiObs = true;
+    std::string ndiSource;
+    std::vector<std::string> ndiSources;
+    std::future<std::pair<std::string, std::vector<std::string>>> ndiSearch;
+    std::wstring ndiSearchStatus;
     int w = 1280, h = 800;
     float sx = 1, sy = 1;
     float fontScale = 1;  // 与字体一致，供 lineText 计算行高，DPI 缩放时不裁字
@@ -196,6 +209,7 @@ struct App {
     ULONGLONG updateStarted = 0;
     int tutorialTopic = -1;
     int yunmengMethod = 0;
+    int ndiTutorialMethod = 0;
     std::wstring infoTitle;
     std::wstring infoBody;
     std::wstring notice;           // 状态栏临时反馈（保存/复制）
@@ -414,7 +428,7 @@ static bool fieldValid(const FieldDef& f, const std::wstring& v) {
                           f.id == F_FWD_IP || f.id == F_FWD_PORT;
     if (f.min == 0 && f.max == 0) {
         if (f.id == F_ROLE) return v == L"sender" || v == L"receiver";
-        if (f.id == F_PROTOCOL) return v == L"ether" || v == L"udp" || v == L"auto";
+        if (f.id == F_PROTOCOL) return v == L"ether" || v == L"udp" || v == L"auto" || v == L"ndi";
         if (f.id == F_UDP_RAW) return v == L"0" || v == L"1";
         if (f.id == F_FWD_IP || f.id == F_TARGET_IP) return isValidIpv4(wideToUtf8(v));
         if (f.id == F_TARGET_MAC) return isValidMac(wideToUtf8(v));
@@ -426,6 +440,9 @@ static bool fieldValid(const FieldDef& f, const std::wstring& v) {
 
 static void syncTextFromConfig(App& a) {
     a.phoneMode = phoneModeFromConfig(a.cfg);
+    a.ndiReceivePanel = !a.cfg.isSender() && a.cfg.receiverProtocol == "ndi";
+    a.ndiSource = a.ini.get("Receiver", "ndi_source");
+    a.ndiObs = a.ini.get("Receiver", "udp_forward_format") != "lstr";
     auto put = [&](int id, const std::string& v) { a.text[id] = utf8ToWide(v); };
     put(F_ROLE, a.cfg.role);
     put(F_PROTOCOL, a.cfg.activeProtocol());
@@ -466,7 +483,7 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
     }
     const auto& role = a.text[F_ROLE];
     const auto& protocol = a.text[F_PROTOCOL];
-    if (role == L"sender" && protocol == L"auto") {
+    if (role == L"sender" && (protocol == L"auto" || protocol == L"ndi")) {
         err = {L"发射端需要指定连接方式", L"双路自动接收仅适用于接收端。",
                L"普通网络选 udp，网线直连可选 ether。", L"协议=auto", L"CFG_SENDER_PROTOCOL"};
         return false;
@@ -589,8 +606,9 @@ static void drawStatusBar(App& a) {
     std::wstring file = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
     std::wstring info = L"配置：" + file + L"  ·  " +
         (a.cfg.isSender() ? L"发送" : L"接收") + L" · " +
-        (a.cfg.activeProtocol() == "udp" ? L"UDP" : L"ETH") + L" · 端口=" +
-        std::to_wstring(a.cfg.isSender() ? a.cfg.port : a.cfg.listenPort);
+        ((a.cfg.isSender() && a.cfg.ndi) || a.ndiReceivePanel ? L"NDI" :
+            (a.cfg.activeProtocol() == "udp" ? L"UDP" : L"ETH") +
+            std::wstring(L" · 端口=") + std::to_wstring(a.cfg.isSender() ? a.cfg.port : a.cfg.listenPort));
     if (a.engine.pid()) info += L"  ·  PID=" + std::to_wstring(a.engine.pid());
     if (a.exitCodeKnown) info += L"  ·  退出码=" + std::to_wstring(a.lastExitCode);
     drawText(rt, a.fSmall.Get(), a.brush.Get(), info, scaled(a, 20, 760, 930, 30), C_TEXT2,
@@ -608,11 +626,14 @@ static void drawRunPage(App& a) {
     card(a, hdr, L"");
     std::wstring proto = a.cfg.activeProtocol() == "udp" ? L"UDP（WiFi/路由器）" : L"ETHER（网线直连）";
     if (a.phoneMode != PhoneMode::Standard) proto = phoneModeLabel(a.phoneMode);
+    if (a.ndiReceivePanel) proto = L"NDI";
     std::wstring role = a.cfg.isSender() ? L"发送端" : L"接收端";
     std::wstring peer = a.cfg.isSender()
         ? (a.cfg.activeProtocol() == "udp" ? L"目标 " + utf8ToWide(a.cfg.targetIp)
                                            : L"目标 MAC " + utf8ToWide(a.cfg.targetMac))
         : L"监听 " + std::to_wstring(a.cfg.listenPort);
+    if (a.phoneMode == PhoneMode::Ndi) peer = L"NDI 源名称：LanStream";
+    if (a.ndiReceivePanel) peer = utf8ToWide(a.ndiSource);
     lineText(a, a.fHead.Get(), role + L" · " + proto, 38, 118, C_TEXT);
     lineText(a, a.fBody.Get(), peer, 38, 144, C_TEXT2);
     bool run = a.engine.running();
@@ -633,7 +654,15 @@ static void drawRunPage(App& a) {
         lineText(a, a.fSmall.Get(), k, 38, static_cast<float>(y), C_TEXT2);
         lineText(a, a.fBody.Get(), v, 170, static_cast<float>(y), C_TEXT);
     };
-    if (a.phoneMode != PhoneMode::Standard) {
+    if (a.ndiReceivePanel) {
+        line(216, L"连接方式", L"NDI 接收");
+        line(240, L"转发格式", a.ndiObs ? L"OBS UDP" : L"常规 UDP");
+        line(264, L"转发地址", a.text[F_FWD_IP] + L":" + a.text[F_FWD_PORT]);
+    } else if (a.phoneMode == PhoneMode::Ndi) {
+        line(216, L"连接方式", L"NDI High Bandwidth");
+        line(240, L"NDI 源名称", L"LanStream");
+        line(264, L"接收方式", L"在接收软件中选择 LanStream 源");
+    } else if (a.phoneMode != PhoneMode::Standard) {
         mode = phoneModeLabel(a.phoneMode);
         line(216, L"连接方式", mode);
         line(240, L"目标", a.text[F_TARGET_IP] + L":" + a.text[F_SENDER_PORT]);
@@ -662,15 +691,21 @@ static void drawRunPage(App& a) {
     wchar_t tt[64]{};
     swprintf_s(tt, L"%llu:%02llu:%02llu", sec / 3600, (sec / 60) % 60, sec % 60);
     lineText(a, a.fBody.Get(), tt, 480, 354, C_TEXT);
-    lineText(a, a.fSmall.Get(), a.phoneMode == PhoneMode::Standard
+    lineText(a, a.fSmall.Get(), a.ndiReceivePanel
+                 ? L"原神的 OBS 网络输入请选择 OBS UDP 转发。"
+                 : a.phoneMode == PhoneMode::Standard
                  ? L"普通网络预设 800 字节，支持巨型帧的 2.5G 链路可用 8000。"
-                 : L"手机 APP 选同名输入源，先启动模型推理。",
+                 : a.phoneMode == PhoneMode::Ndi
+                     ? L"接收软件刷新 NDI 来源后，选择 LanStream。"
+                     : L"接收软件选择对应输入源。",
              38, 382, C_PRIMARY_TEXT);
-    if (a.engine.lowFps()) {
+    if (a.engine.lowFps() && a.ndiReceivePanel) {
+        lineText(a, a.fSmall.Get(), L"接收帧率偏低。请检查发送端帧率和网络连接。", 38, 410, C_WARNING);
+    } else if (a.engine.lowFps()) {
         lineText(a, a.fSmall.Get(),
                  L"FPS 偏低：源端静止。下一步：移动窗口/播放视频后自动恢复。",
                  38, 410, C_WARNING);
-    } else if (a.phoneMode == PhoneMode::Standard) {
+    } else if (!a.ndiReceivePanel && a.phoneMode == PhoneMode::Standard) {
         lineText(a, a.fSmall.Get(), L"需要按 MAC 发帧时选 ETHER 网线直连，需 Npcap 和管理员权限。",
                  38, 410, C_TEXT2);
     }
@@ -681,8 +716,30 @@ static void drawRunPage(App& a) {
     // 右列主预览位：与连接信息同高起步，高 280 逻辑像素，足以看清 640×640 画面。
     // 发送端显示“预览在接收端”空状态；接收端实时绘制共享内存画面。
     D2D_RECT_F pv = scaled(a, 644, 184, 616, 280);
-    card(a, pv, a.cfg.isSender() ? L"发射模式" : L"接收端预览");
+    card(a, pv, a.cfg.isSender() ? L"发射模式" :
+                  a.ndiReceivePanel && !run ? L"NDI 接收与转发" : L"接收端预览");
     if (!a.cfg.isSender()) {
+        if (!run && a.ndiReceivePanel) {
+            button(a, scaled(a, 662, 224, 128, 30), L"常规接收", CMD_NDI_PREVIEW, C_SURFACE2);
+            button(a, scaled(a, 798, 224, 128, 30),
+                   a.ndiSearch.valid() ? L"搜索中…" : L"搜索 NDI 源", CMD_NDI_SEARCH, C_PRIMARY, !a.ndiSearch.valid());
+            button(a, scaled(a, 934, 224, 148, 30), L"OBS UDP 转发", CMD_NDI_OBS, a.ndiObs ? C_PRIMARY : C_SURFACE2);
+            button(a, scaled(a, 1090, 224, 150, 30), L"常规 UDP 转发", CMD_NDI_LSTR, !a.ndiObs ? C_PRIMARY : C_SURFACE2);
+            const auto source = a.ndiSource.empty() ? a.ndiSearchStatus : utf8ToWide(a.ndiSource);
+            drawText(rt, a.fSmall.Get(), a.brush.Get(), source,
+                     scaled(a, 734, 260, 386, 30), C_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            button(a, scaled(a, 662, 260, 65, 30), L"上一个", CMD_NDI_PREV, C_SURFACE2, a.ndiSources.size() > 1);
+            button(a, scaled(a, 1128, 260, 112, 30), L"下一个源", CMD_NDI_NEXT, C_SURFACE2, a.ndiSources.size() > 1);
+            lineText(a, a.fSmall.Get(), L"转发 IP", 662, 300, C_TEXT);
+            lineText(a, a.fSmall.Get(), L"转发端口", 662, 338, C_TEXT);
+            lineText(a, a.fSmall.Get(), L"裁剪宽度", 662, 376, C_TEXT);
+            lineText(a, a.fSmall.Get(), L"JPEG 画质", 662, 414, C_TEXT);
+            inputBox(a, scaled(a, 822, 296, 418, 30), F_FWD_IP, L"转发 IP");
+            inputBox(a, scaled(a, 822, 334, 418, 30), F_FWD_PORT, L"转发端口");
+            inputBox(a, scaled(a, 822, 372, 418, 30), F_CROP, L"裁剪宽度");
+            inputBox(a, scaled(a, 822, 410, 418, 30), F_QUALITY, L"JPEG 画质");
+        } else {
+        if (!run) button(a, scaled(a, 1060, 194, 180, 32), L"NDI 接收", CMD_NDI_RECEIVE, C_PRIMARY);
         a.preview.tick(rt, a.factory.Get());
         if (a.preview.bitmap() && a.preview.width() > 0) {
             float bw = static_cast<float>(a.preview.width());
@@ -702,23 +759,28 @@ static void drawRunPage(App& a) {
             lineText(a, a.fSmall.Get(), a.preview.status(),
                      pv.left / a.sx + 18, pv.bottom / a.sy - 22, C_TEXT2);
         }
+        }
     } else {
-        button(a, scaled(a, 662, 226, 164, 34), L"常规", CMD_PHONE_STANDARD,
+        button(a, scaled(a, 662, 226, 114, 34), L"常规", CMD_PHONE_STANDARD,
                a.phoneMode == PhoneMode::Standard ? C_PRIMARY : C_SURFACE2, !run);
-        button(a, scaled(a, 834, 226, 196, 34), L"专用 UDP（DXJP）", CMD_PHONE_DXJP,
+        button(a, scaled(a, 784, 226, 170, 34), L"专用 UDP（DXJP）", CMD_PHONE_DXJP,
                a.phoneMode == PhoneMode::Dxjp ? C_PRIMARY : C_SURFACE2, !run);
-        button(a, scaled(a, 1038, 226, 204, 34), L"OBS UDP", CMD_PHONE_OBS,
+        button(a, scaled(a, 962, 226, 130, 34), L"OBS UDP", CMD_PHONE_OBS,
                a.phoneMode == PhoneMode::Obs ? C_PRIMARY : C_SURFACE2, !run);
+        button(a, scaled(a, 1100, 226, 142, 34), L"NDI", CMD_NDI,
+               a.phoneMode == PhoneMode::Ndi ? C_PRIMARY : C_SURFACE2, !run);
         if (a.phoneMode != PhoneMode::Standard) {
-            const wchar_t* labels[] = {L"手机 IPv4", L"端口", L"正方形尺寸", L"JPEG 画质", L"帧率"};
+            const wchar_t* labels[] = {L"目标 IPv4", L"端口", L"正方形尺寸", L"JPEG 画质", L"帧率"};
+            float y = 270.0f;
             for (int i = 0; i < 5; ++i) {
-                const float y = 270.0f + i * 36.0f;
+                if (a.phoneMode == PhoneMode::Ndi && kPhoneFields[i] != F_CROP && kPhoneFields[i] != F_FPS) continue;
                 lineText(a, a.fSmall.Get(), labels[i], 662, y + 5, C_TEXT);
                 if (run) {
                     lineText(a, a.fSmall.Get(), a.text[kPhoneFields[i]], 830, y + 5, C_TEXT);
                 } else {
                     inputBox(a, scaled(a, 822.0f, y, 410.0f, 30.0f), kPhoneFields[i], labels[i]);
                 }
+                y += 36.0f;
             }
         } else {
             lineText(a, a.fSmall.Get(), L"电脑链路请在设置页配置。发给手机时，在此选 APP 使用的模式。",
@@ -1096,12 +1158,14 @@ static constexpr TutorialTopic kTutorial[] = {
     {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿可降低帧率、画质或尺寸；测帧率时请播放动态画面。"},
     {L"接收报错或频繁断联", L"补救的多种不同措施：\n1、进入本程序的【设置】页面，修改分片大小，降低分片数值，例如800。\n2、把UDP原始模式，改为1或者0。\n3、降低质量，比如从100降低到90。"},
     {L"原神AI 接收画面", nullptr},
+    {L"NDI使用教程", nullptr},
 };
+static constexpr int kNdiTutorialTopic = static_cast<int>(ARRAYSIZE(kTutorial)) - 1;
 
 static constexpr TutorialTopic kYunmengMethods[] = {
     {L"OBS UDP 直发",
      L"1、确认两台电脑的网络互通。在副机打开命令提示符，输入 ipconfig，查看正在使用的网卡的 IPv4 地址。分别记下发送电脑和副机的实际地址。\n\n"
-     L"2、发送电脑打开 LanStream，选择发送端。在「运行 → 发射模式」选「OBS UDP」。手机 IPv4 一栏填副机的 IPv4 地址，端口填 12345，尺寸填 480，画质填 100，帧率填 240，点「开始」。\n\n"
+     L"2、发送电脑打开 LanStream，选择发送端。在「运行 → 发射模式」选「OBS UDP」。「目标 IPv4」填副机的 IPv4 地址，端口填 12345，尺寸填 480，画质填 100，帧率填 240，点「开始」。\n\n"
      L"3、副机打开原神AI。在「设备配置 → 图像输入源」选「OBS 网络输入」，协议类型选 UDP，远程 IP 填发送电脑的 IPv4 地址，监听端口填 12345，点「启动线程」，确认显示「运行中」。\n\n"
      L"这条链路副机只需运行原神AI。OBS UDP 自动处理分包。"},
     {L"常规 UDP 转发",
@@ -1116,6 +1180,21 @@ static constexpr TutorialTopic kYunmengMethods[] = {
      L"4、依次启动副机 LanStream、发送电脑 LanStream。副机原神AI 选「OBS 网络输入 → UDP」，远程 IP 填发送电脑的 IPv4 地址，监听端口填 12345，点「启动线程」。"},
 };
 
+static constexpr TutorialTopic kNdiTutorialMethods[] = {
+    {L"NDI 直连",
+     L"1、让两台电脑接入同一个局域网。主机安装官方 NDI 6 x64 Runtime，再打开 LanStream。\n\n"
+     L"2、主机选「发送端」，在「运行 → 发射模式」选「NDI」。正方形尺寸填 480，帧率先填 60，点「开始」。画面稳定后可尝试 120 或 240。\n\n"
+     L"3、副机打开原神AI。在「设备配置 → 图像输入源」选「NDI 网络输入」，在「NDI 源」选主机名后带（LanStream）的条目。带宽模式保留「最高质量」，点「启动线程」，确认显示「NDI 已连接」。副机只需运行原神AI。"},
+    {L"NDI 转 OBS UDP",
+     L"1、主机按「NDI 直连」前两步发射。480×480 转发先用 120 帧。副机也安装 NDI 6 x64 Runtime，打开 LanStream，选择「接收端」。\n\n"
+     L"2、在副机 LanStream 的「运行」页点「NDI 接收 → 搜索 NDI 源」，选主机的 LanStream。点「OBS UDP 转发」，转发 IP 填 127.0.0.1，转发端口填 12345，裁剪宽度填 480，JPEG 画质填 100，点「开始」。\n\n"
+     L"3、在原神AI 选「OBS 网络输入 → UDP」。远程 IP 填主机的 IPv4 地址，监听端口填 12345，点「启动线程」。127.0.0.1 是副机上的本机转发地址。"},
+    {L"搜不到源或卡顿",
+     L"1、确认主机已点「开始」并显示「运行中」。若提示找不到 Runtime，先从官方 https://ndi.link/NDIRedistV6 安装 x64 运行库，再重试。\n\n"
+     L"2、确认两台电脑能在局域网互通，并在 Windows 防火墙中允许 LanStream 在所用网络上通信。重新打开副机的 NDI 源列表或点「搜索 NDI 源」。\n\n"
+     L"3、切换链路前先终止原神AI 的线程。画面卡顿时先降到 60 帧复测。原神的 OBS 网络输入应选「OBS UDP 转发」；原神支持 NDI 时可优先直连。"},
+};
+
 static void drawTutorial(App& a) {
     box(a.rt.Get(), a.brush.Get(),
         D2D1::RectF(0, 0, static_cast<float>(a.w), static_cast<float>(a.h)),
@@ -1124,23 +1203,34 @@ static void drawTutorial(App& a) {
     card(a, scaled(a, 180, 100, 920, 600), L"使用教程");
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTutorial)); ++i) {
         const bool selected = i == a.tutorialTopic;
-        button(a, scaled(a, 208, 164 + 54 * i, 200, 44), kTutorial[i].title,
+        button(a, scaled(a, 208, 164 + 49 * i, 200, 41), kTutorial[i].title,
                CMD_TUTORIAL_TOPIC + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
     }
     const auto& topic = kTutorial[a.tutorialTopic];
     lineText(a, a.fTitle.Get(), topic.title, 440, 164, C_TEXT);
-    const bool isYunmeng = topic.body == nullptr;
-    if (isYunmeng) {
-        for (int i = 0; i < static_cast<int>(ARRAYSIZE(kYunmengMethods)); ++i) {
-            const bool selected = i == a.yunmengMethod;
-            button(a, scaled(a, 440 + i * 182, 210, 170, 36), kYunmengMethods[i].title,
-                   CMD_YUNMENG_METHOD + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
+    const bool isNdi = a.tutorialTopic == kNdiTutorialTopic;
+    const bool hasMethods = topic.body == nullptr;
+    const wchar_t* body = topic.body;
+    if (hasMethods) {
+        const auto& methods = isNdi ? kNdiTutorialMethods : kYunmengMethods;
+        const int active = isNdi ? a.ndiTutorialMethod : a.yunmengMethod;
+        const int command = isNdi ? CMD_NDI_TUTORIAL_METHOD : CMD_YUNMENG_METHOD;
+        for (int i = 0; i < static_cast<int>(ARRAYSIZE(methods)); ++i) {
+            const bool selected = i == active;
+            button(a, scaled(a, 440 + i * 182, 210, 170, 36), methods[i].title,
+                   command + i, selected ? C_PRIMARY : C_SURFACE2, true, selected);
         }
+        body = methods[active].body;
     }
-    drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(),
-             isYunmeng ? kYunmengMethods[a.yunmengMethod].body : topic.body,
-             isYunmeng ? scaled(a, 440, 254, 628, 362) : scaled(a, 440, 208, 628, 378), C_TEXT,
+    drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(), body,
+             hasMethods ? scaled(a, 440, 254, 628, 292) : scaled(a, 440, 208, 628, 378), C_TEXT,
              DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (hasMethods) {
+        drawText(a.rt.Get(), a.fBody.Get(), a.brush.Get(),
+                 L"检查画面：线程启动后，点「推理设置」，勾选「显示推理窗口」。让主机播放动态画面，观察实时预览至少 2 分钟，确认画面持续更新，没有花屏、绿屏、明显偏色或卡住。",
+                 scaled(a, 440, 549, 628, 68), C_PRIMARY_TEXT,
+                 DWRITE_TEXT_ALIGNMENT_LEADING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
     if (a.tutorialTopic == 1 || a.tutorialTopic == 4) {
         button(a, scaled(a, 532, 530, 160, 46), L"点击下载Npcap", CMD_NPCAP_DOWNLOAD, C_PRIMARY);
         button(a, scaled(a, 714, 530, 160, 46), L"备用下载Npcap", CMD_NPCAP_BACKUP, C_SURFACE2);
@@ -1223,6 +1313,7 @@ static void wizardApply(App& a) {
     cfg.receiverProtocol = cfg.senderProtocol;
     if (wizardIsSender(a)) {
         cfg.udpDxjp = false;
+        cfg.ndi = false;
         if (cfg.udpRawChunked) cfg.udpRaw = 0;
         cfg.udpRawChunked = false;
     }
@@ -1353,36 +1444,86 @@ static const AdapterInfo* adapterForConfig(const ConfigData& cfg,
 
 static bool savePhoneSettings(App& a, AppError& err) {
     const bool usePhone = a.phoneMode != PhoneMode::Standard;
+    const bool ndi = a.phoneMode == PhoneMode::Ndi;
     if (!a.cfg.isSender() || (!usePhone && phoneModeFromConfig(a.cfg) == PhoneMode::Standard))
         return true;
 
     IniStore updated = a.ini;
     if (usePhone) {
         for (int id : kPhoneFields) {
+            if (ndi && id != F_CROP && id != F_FPS) continue;
             for (const FieldDef& field : g_fields) {
                 if (field.id != id) continue;
                 const std::wstring& value = a.text[id];
-                if (fieldValid(field, value) &&
+                if (fieldValid(field, value) && (!ndi || id != F_FPS || _wtoi(value.c_str()) > 0) &&
                     (id != F_TARGET_IP || (!value.empty() && value != L"0.0.0.0"))) break;
-                err = {L"手机发射参数有误",
+                err = {L"发射参数有误",
                        L"请检查「" + std::wstring(field.label) + L"」的值。",
                        id == F_TARGET_IP ? L"填写手机 APP 显示的 IPv4 地址，例如 192.168.1.34。"
-                                        : L"允许范围为 " + std::wstring(field.unit) + L"。",
+                                        : L"允许范围为 " + std::wstring(ndi && id == F_FPS ? L"1-1000" : field.unit) + L"。",
                        L"当前值：" + value, L"PHONE_CONFIG_INVALID"};
                 return false;
             }
         }
-        updated.set("Sender", "protocol", "udp");
-        updated.set("Sender", "target_ip", wideToUtf8(a.text[F_TARGET_IP]));
-        updated.set("Sender", "port", wideToUtf8(a.text[F_SENDER_PORT]));
+        if (!ndi) {
+            updated.set("Sender", "protocol", "udp");
+            updated.set("Sender", "target_ip", wideToUtf8(a.text[F_TARGET_IP]));
+            updated.set("Sender", "port", wideToUtf8(a.text[F_SENDER_PORT]));
+            updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
+        }
         updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
-        updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
         updated.set("Sender", "fps", wideToUtf8(a.text[F_FPS]));
     }
     const bool obs = a.phoneMode == PhoneMode::Obs;
+    updated.set("Sender", "ndi", ndi ? "1" : "0");
     updated.set("Sender", "udp_dxjp", a.phoneMode == PhoneMode::Dxjp ? "1" : "0");
     updated.set("Sender", "udp_raw", obs ? "1" : "0");
     updated.set("Sender", "udp_raw_chunked", obs ? "1" : "0");
+    if (!updated.save(err)) return false;
+    a.ini = std::move(updated);
+    a.cfg.readFrom(a.ini);
+    syncTextFromConfig(a);
+    return true;
+}
+
+static bool saveNdiReceiverSettings(App& a, AppError& err) {
+    if (a.cfg.isSender() || (!a.ndiReceivePanel && a.cfg.receiverProtocol != "ndi")) return true;
+    IniStore updated = a.ini;
+    if (a.ndiReceivePanel) {
+        if (a.ndiSource.empty()) {
+            err = {L"未选择 NDI 源", L"接收端需要一个在线画面源。", L"点击「搜索 NDI 源」，在结果中选择来源。", L"", L"NDI_SOURCE_REQUIRED"};
+            return false;
+        }
+        for (const auto& field : g_fields) {
+            if (field.id != F_FWD_IP && field.id != F_FWD_PORT && field.id != F_CROP && field.id != F_QUALITY) continue;
+            const auto& value = a.text[field.id];
+            if (fieldValid(field, value) && (field.id != F_FWD_IP || (!value.empty() && value != L"0.0.0.0")) &&
+                (field.id != F_FWD_PORT || _wtoi(value.c_str()) > 0)) continue;
+            err = {L"转发参数无效", std::wstring(field.label) + L"的值不符合要求。",
+                   field.id == F_FWD_IP ? L"填接收软件所在电脑的 IPv4，同机用 127.0.0.1。" :
+                       L"请核对输入范围和监听端口。", value, L"NDI_FORWARD_CONFIG"};
+            return false;
+        }
+        if (a.cfg.receiverProtocol != "ndi") {
+            updated.set("Receiver", "previous_protocol", a.cfg.receiverProtocol);
+            updated.set("Receiver", "previous_forward_ip", a.cfg.forwardIp);
+            updated.set("Receiver", "previous_forward_port", std::to_string(a.cfg.forwardPort));
+            updated.set("Receiver", "previous_forward_format", a.ini.get("Receiver", "udp_forward_format", "jpeg"));
+        }
+        updated.set("Receiver", "protocol", "ndi");
+        updated.set("Receiver", "ndi_source", a.ndiSource);
+        updated.set("Receiver", "udp_forward_format", a.ndiObs ? "obs" : "lstr");
+        updated.set("Receiver", "udp_forward_ip", wideToUtf8(a.text[F_FWD_IP]));
+        updated.set("Receiver", "udp_forward_port", wideToUtf8(a.text[F_FWD_PORT]));
+        updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
+        updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
+    } else {
+        updated.set("Receiver", "protocol", a.ini.get("Receiver", "previous_protocol", "udp"));
+        updated.set("Receiver", "udp_forward_ip", a.ini.get("Receiver", "previous_forward_ip", a.cfg.forwardIp));
+        updated.set("Receiver", "udp_forward_port", a.ini.get("Receiver", "previous_forward_port", std::to_string(a.cfg.forwardPort)));
+        updated.set("Receiver", "udp_forward_format",
+                    a.ini.get("Receiver", "previous_forward_format", a.ini.get("Receiver", "udp_forward_format", "jpeg")));
+    }
     if (!updated.save(err)) return false;
     a.ini = std::move(updated);
     a.cfg.readFrom(a.ini);
@@ -1409,7 +1550,8 @@ static void startEngine(App& a) {
         showError(a, err); return;
     }
     if (!savePhoneSettings(a, err)) { showError(a, err); return; }
-    if (a.cfg.activeProtocol() == "ether" && !isProcessElevated()) {
+    if (!saveNdiReceiverSettings(a, err)) { showError(a, err); return; }
+    if (!(a.cfg.isSender() && a.cfg.ndi) && a.cfg.activeProtocol() == "ether" && !isProcessElevated()) {
         err.what = L"需要管理员权限";
         err.why = L"ETHER 模式要打开网卡收发原始以太网帧，普通权限无法访问 Npcap。";
         err.next = L"右键 LanStream.exe，选择“以管理员身份运行”；或把连接方式改成 UDP（WiFi/路由器）。";
@@ -1554,6 +1696,11 @@ static void handleCommand(App& a, int id) {
     case CMD_YUNMENG_METHOD + 2:
         a.yunmengMethod = id - CMD_YUNMENG_METHOD;
         break;
+    case CMD_NDI_TUTORIAL_METHOD:
+    case CMD_NDI_TUTORIAL_METHOD + 1:
+    case CMD_NDI_TUTORIAL_METHOD + 2:
+        a.ndiTutorialMethod = id - CMD_NDI_TUTORIAL_METHOD;
+        break;
     case CMD_COPY_ERROR: {
         AppError e;
         if (!copyToClipboard(a.lastError.text(), &e)) guiLog(L"复制错误详情失败 " + e.text());
@@ -1568,7 +1715,40 @@ static void handleCommand(App& a, int id) {
     case CMD_PHONE_STANDARD:
         a.phoneMode = PhoneMode::Standard;
         break;
+    case CMD_NDI:
+        a.phoneMode = PhoneMode::Ndi;
+        break;
     case CMD_START: if (a.engine.running()) stopEngine(a); else startEngine(a); break;
+    case CMD_NDI_RECEIVE:
+        a.ndiReceivePanel = true;
+        if (a.ndiSource.empty()) a.ndiSearchStatus = L"请先搜索 NDI 源";
+        if (a.text[F_FWD_IP].empty()) {
+            a.text[F_FWD_IP] = L"127.0.0.1";
+            a.text[F_FWD_PORT] = L"12345";
+        }
+        break;
+    case CMD_NDI_PREVIEW: a.ndiReceivePanel = false; break;
+    case CMD_NDI_OBS: a.ndiObs = true; break;
+    case CMD_NDI_LSTR: a.ndiObs = false; break;
+    case CMD_NDI_PREV:
+    case CMD_NDI_NEXT:
+        if (!a.ndiSources.empty()) {
+            auto it = std::find(a.ndiSources.begin(), a.ndiSources.end(), a.ndiSource);
+            const size_t size = a.ndiSources.size();
+            const size_t index = it == a.ndiSources.end() ? 0 :
+                (static_cast<size_t>(it - a.ndiSources.begin()) + (id == CMD_NDI_NEXT ? 1 : size - 1)) % size;
+            a.ndiSource = a.ndiSources[index];
+        }
+        break;
+    case CMD_NDI_SEARCH:
+        if (!a.ndiSearch.valid()) {
+            a.ndiSearch = std::async(std::launch::async, [] {
+                NdiReceive ndi;
+                if (!ndi.open()) return std::make_pair(ndi.error(), std::vector<std::string>{});
+                return std::make_pair(std::string{}, ndi.discover(1800));
+            });
+        }
+        break;
     case CMD_CLEAR_LOG:
         if (a.engine.running()) {
             AppError err;
@@ -1840,6 +2020,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         ++a.tickCount;
+        if (a.ndiSearch.valid() && a.ndiSearch.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            std::pair<std::string, std::vector<std::string>> result;
+            try {
+                result = a.ndiSearch.get();
+            } catch (const std::exception& error) {
+                result.first = std::string("NDI 搜索任务异常退出。下一步：重试搜索；仍失败请重启程序。") +
+                    " 错误详情：" + error.what();
+            }
+            auto& [error, sources] = result;
+            a.ndiSources = std::move(sources);
+            if (std::find(a.ndiSources.begin(), a.ndiSources.end(), a.ndiSource) == a.ndiSources.end())
+                a.ndiSource = a.ndiSources.empty() ? "" : a.ndiSources.front();
+            a.ndiSearchStatus = L"未找到在线 NDI 源";
+            if (!error.empty()) {
+                const std::wstring details = utf8ToWide(error);
+                const auto next = details.find(L"下一步：");
+                AppError e;
+                e.what = L"无法搜索 NDI 源";
+                e.why = details.substr(0, next);
+                if (next != std::wstring::npos) e.next = details.substr(next + 4);
+                e.code = L"NDI_SEARCH_RUNTIME";
+                showError(a, e);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (a.updateState == App::UpdateState::Checking && a.updateFuture.valid() &&
             a.updateFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try { a.updateResult = a.updateFuture.get(); }

@@ -85,6 +85,7 @@ struct ConfigData {
     int maxPayload = static_cast<int>(ether_stream::kDefaultMaxPayload);
     int udpRaw = 0;
     bool udpDxjp = false;
+    bool ndi = false;
     bool udpRawChunked = false;
     std::string forwardIp;
     int forwardPort = 4455;

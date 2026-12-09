@@ -59,6 +59,8 @@
 
 using Microsoft::WRL::ComPtr;
 
+#include "ndi_sender.h"
+
 namespace {
 
 constexpr int kMaxFragCount = 4096;         // 单帧最大分片数；与接收端上限一致
@@ -162,6 +164,7 @@ struct Config {
     size_t udpRawLimit = 0;  // 非零时只发送符合上限的裸 JPEG
     bool udpRawChunked = false;
     bool udpDxjp = false;
+    bool ndi = false;
     bool isUdp() const { return protocol == ether_stream::kProtocolUdp; }
 };
 
@@ -305,6 +308,7 @@ Config loadConfig() {
     c.udpRaw = (udpRaw == 1);
     c.udpRawChunked = getInt({L"udp_raw_chunked"}, 0) == 1;
     c.udpDxjp = getInt({L"udp_dxjp"}, 0) == 1;
+    c.ndi = getInt({L"ndi"}, 0) == 1;
 
     c.crop = getInt({L"crop", L"Crop"}, 640);
     c.fps = getInt({L"fps", L"Fps"}, 240);
@@ -636,6 +640,7 @@ struct App {
     Npcap::pcap_t* pcapHandle = nullptr;
     Npcap* np = nullptr;
     ether_stream::UdpSender udp;   // UDP 模式独占；ETHER 模式不使用
+    NdiSender ndi;
     std::string bindIp;            // UDP 模式按 adapter_guid 解析出的本地 IPv4（留空走路由）
 
     std::atomic<bool> quit{false};
@@ -795,6 +800,14 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
         }
 
         auto t0 = std::chrono::steady_clock::now();
+        if (app.cfg.ndi) {
+            const uint64_t sendStart = steadyUs();
+            app.ndi.send(task.bgra.data(), task.w, task.h, task.pitch,
+                         app.cfg.fps > 0 ? app.cfg.fps : 60);
+            addStat(app.sendStat, steadyUs() - sendStart);
+            app.sentFrames.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
         unsigned long jpegSize = 0;
         int quality = app.cfg.quality;
         int rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
@@ -1485,8 +1498,13 @@ int runSender(int argc, char* argv[]) {
     try {
         app.cfg = loadConfig();
         const bool isUdp = app.cfg.isUdp();
-        std::printf("[信息] 协议=%s\n", isUdp ? "UDP(WiFi/路由器可用)" : "ETHER(需Npcap/网线直连)");
-        if (isUdp) {
+        std::printf("[信息] 协议=%s\n", app.cfg.ndi ? "NDI High Bandwidth" :
+                    isUdp ? "UDP(WiFi/路由器可用)" : "ETHER(需Npcap/网线直连)");
+        if (app.cfg.ndi) {
+            if (app.cfg.fps <= 0) throw FatalError("NDI 需要明确的帧率，请设置为 1–1000。");
+            if (const char* error = app.ndi.open("LanStream")) throw FatalError(error);
+            logLine("[信息] NDI 源=LanStream 裁剪=%d 帧率=%d", app.cfg.crop, app.cfg.fps);
+        } else if (isUdp) {
             // UDP 路径：不加载 Npcap、不需要管理员。只解析目标 IP 与可选绑定网卡 IPv4。
             const std::string cfgName = es::err::wideToUtf8(g_configPathW);
             if (app.cfg.targetIp.empty()) {
@@ -1674,7 +1692,10 @@ int runSender(int argc, char* argv[]) {
             uint64_t seAvg = stageAvgUs(seUs, seCnt, prevSendUs, prevSendCnt);
             uint64_t capAvg = stageAvgUs(capUs, capCnt, prevCapUs, prevCapCnt);
             uint64_t jitAvg = stageAvgUs(jitUs, jitCnt, prevJitUs, prevJitCnt);
-            logLine("[统计] FPS=%.1f 读回=%lluus 排队=%lluus 编码=%lluus 发送=%lluus 采集间隔=%lluus 抖动=%lluus 已发字节=%llu 跳过=%llu 丢帧=%llu",
+            const std::string transferStat = app.cfg.ndi
+                ? "NDI连接=" + std::to_string(app.ndi.connections())
+                : "已发字节=" + std::to_string(app.wireBytes.load());
+            logLine("[统计] FPS=%.1f 读回=%lluus 排队=%lluus 编码=%lluus 发送=%lluus 采集间隔=%lluus 抖动=%lluus %s 跳过=%llu 丢帧=%llu",
                     fps,
                     static_cast<unsigned long long>(rbAvg),
                     static_cast<unsigned long long>(quAvg),
@@ -1682,7 +1703,7 @@ int runSender(int argc, char* argv[]) {
                     static_cast<unsigned long long>(seAvg),
                     static_cast<unsigned long long>(capAvg),
                     static_cast<unsigned long long>(jitAvg),
-                    static_cast<unsigned long long>(app.wireBytes.load()),
+                    transferStat.c_str(),
                     static_cast<unsigned long long>(app.skipped.load()),
                     static_cast<unsigned long long>(app.dropped.load()));
             if (!lowFpsHintLogged && app.cfg.fps > 0 &&

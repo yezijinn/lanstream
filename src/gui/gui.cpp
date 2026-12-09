@@ -1,5 +1,6 @@
 ﻿// gui.cpp - 通用工具、INI、诊断、进程、预览实现
 #include "gui.h"
+#include "../common/ndi_runtime.h"
 #include "../common/protocol.h"
 
 #include <wrl/client.h>
@@ -427,6 +428,7 @@ void ConfigData::readFrom(const IniStore& ini) {
     maxPayload = std::atoi(ini.get("Sender", "max_payload", std::to_string(ether_stream::kDefaultMaxPayload)).c_str());
     udpRaw = std::atoi(ini.get("Sender", "udp_raw", "0").c_str());
     udpDxjp = ini.get("Sender", "udp_dxjp") == "1";
+    ndi = ini.get("Sender", "ndi") == "1";
     udpRawChunked = ini.get("Sender", "udp_raw_chunked") == "1";
     forwardIp = ini.get("Receiver", "udp_forward_ip");
     forwardPort = std::atoi(ini.get("Receiver", "udp_forward_port", "4455").c_str());
@@ -449,12 +451,22 @@ void ConfigData::writeTo(IniStore& ini) const {
     ini.set("Sender", "max_payload", std::to_string(maxPayload));
     ini.set("Sender", "udp_raw", std::to_string(udpRaw));
     ini.set("Sender", "udp_dxjp", udpDxjp ? "1" : "0");
+    ini.set("Sender", "ndi", ndi ? "1" : "0");
     ini.set("Sender", "udp_raw_chunked", udpRawChunked ? "1" : "0");
     ini.set("Receiver", "udp_forward_ip", forwardIp);
     ini.set("Receiver", "udp_forward_port", std::to_string(forwardPort));
 }
 
 std::wstring ConfigData::summary() const {
+    if (isSender() && ndi) {
+        return L"角色：发送端\n连接方式：NDI High Bandwidth\n来源：LanStream\n裁剪：" +
+               std::to_wstring(crop) + L"\n帧率：" + std::to_wstring(fps);
+    }
+    if (!isSender() && receiverProtocol == "ndi") {
+        return L"角色：接收端\n连接方式：NDI\n裁剪：" +
+               std::to_wstring(crop) + L"×" + std::to_wstring(crop) +
+               L"\nUDP 转发地址：" + utf8ToWide(forwardIp) + L":" + std::to_wstring(forwardPort);
+    }
     std::wstring proto = activeProtocol() == "udp" ? L"WiFi/路由器 UDP" : L"网线直连 ETHER";
     return L"角色：" + std::wstring(isSender() ? L"发送端" : L"接收端") +
            L"\n连接方式：" + proto +
@@ -591,6 +603,25 @@ bool isProcessElevated() {
 
 void refreshDiagnostics(std::vector<DiagResult>& out, const ConfigData& cfg, const IniStore& ini) {
     out.clear();
+    if ((cfg.isSender() && cfg.ndi) || (!cfg.isSender() && cfg.receiverProtocol == "ndi")) {
+        DWORD error = ERROR_SUCCESS;
+        if (const auto module = ndi_runtime::load(error)) {
+            FreeLibrary(module);
+            out.push_back(makeDiag(L"NDI 6 Runtime", 0, L"已找到并加载 x64 运行库。", L"无需操作。"));
+        } else {
+            out.push_back(makeDiag(L"NDI 6 Runtime", 2,
+                error == ERROR_FILE_NOT_FOUND ? L"未找到 x64 运行库。" : L"Windows 无法加载 x64 运行库。",
+                L"从 https://ndi.link/NDIRedistV6 安装或修复后重试。",
+                L"Windows 错误码=" + std::to_wstring(error)));
+        }
+        if (!cfg.isSender()) {
+            const bool hasSource = !ini.get("Receiver", "ndi_source").empty();
+            out.push_back(makeDiag(L"NDI 源", hasSource ? 0 : 1,
+                hasSource ? L"配置已保存 NDI 源。" : L"尚未选择 NDI 源。",
+                L"在运行页点击「搜索 NDI 源」，确认发送端在线。"));
+        }
+        return;
+    }
     // 1. 管理员权限
     {
         bool admin = isProcessElevated();
