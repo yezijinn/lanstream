@@ -1,13 +1,16 @@
-# SECURITY.md
+# 安全说明
 
 LanStream 是开源屏幕镜像工具（GPL-3.0）。本文说明它的正常行为、为何可能被安全软件误报、以及用户如何自行核查、提交误报。**本项目不为 exe 签名，也不做任何检测规避。**
 
 ## 1. 正常行为清单
 
 - 屏幕采集：使用 Windows DXGI Desktop Duplication 抓取桌面画面，压缩为 JPEG。
-- 网络发送：UDP 模式向目标 IP 的 UDP 4456 端口发送 JPEG 分片；ETHER 模式以 EtherType 0x88B5 原始以太网帧发送（需 Npcap + 管理员）。
+- 网络发送：UDP 模式向配置的目标 IP 和端口发送画面，常规 UDP 默认端口为 4456；ETHER 模式以 EtherType 0x88B5 原始以太网帧发送（需 Npcap + 管理员）。
+- NDI：选择 NDI 模式时调用本地 NDI Runtime 发现、发布或接收画面。
+- 截图：用户开启后，将画面写成 PNG 到设置的本机目录。独立截图可用系统最后输入活动时间作为条件。
+- 更新检查：查询项目的版本标签，打开下载页由用户操作。
 - 共享内存：接收端把解码帧写入 Local\LanStreamFrame_v1 共享内存；仅供本机进程读取。
-- 日志：GUI 和引擎在运行目录 bin\logs\ 写文本日志；可通过界面查看和复制。
+- 日志：GUI 和引擎在 exe 旁的 `logs` 目录写文本日志；可通过界面查看和复制。
 - 子进程管理：GUI 用 CreateProcessW + CREATE_NO_WINDOW 启动自身（同一 LanStream.exe，带 --engine sender/receiver 与绝对路径 --config），stdout/stderr 重定向到日志；用 Job Object 绑定子进程，窗口关闭时结束引擎，**防止引擎残留占用 UDP 4456 端口**。这是正常父子进程管理，不是隐藏注入或持久化。
 - 服务状态只读：GUI 用 OpenSCManagerW(SC_MANAGER_CONNECT) + OpenServiceW(L"npcap", SERVICE_QUERY_STATUS) 查询 Npcap 服务状态，仅用于诊断提示，不创建/修改/删除服务。
 - 打开日志/目录：GUI 用 ShellExecuteW(L"open", ...) 打开日志文件或所在文件夹，非下载执行。
@@ -26,17 +29,17 @@ LanStream 是开源屏幕镜像工具（GPL-3.0）。本文说明它的正常行
 
 哈希（PowerShell）：
 
-`powershell
-Get-FileHash -Algorithm SHA256 .\dist\LanStream.exe
-`
+```powershell
+Get-FileHash -Algorithm SHA256 .\LanStream.exe
+```
 
-结果可与 dist\SHA256SUMS.txt 比对。重建 exe 后哈希会变化，须重新生成该文件。
+在 exe 所在目录运行。若对应发布页公布了 SHA-256，可与其比对。自己构建时可用同一次构建生成的 `dist/SHA256SUMS.txt`。
 
 签名状态：
 
-`powershell
-Get-AuthenticodeSignature .\dist\LanStream.exe
-`
+```powershell
+Get-AuthenticodeSignature .\LanStream.exe
+```
 
 当前唯一 exe 为 NotSigned（未签名），这是预期状态，不代表中毒。
 
@@ -47,7 +50,7 @@ Get-AuthenticodeSignature .\dist\LanStream.exe
 
 提交时建议附：
 
-1. LanStream.exe 与 SHA256SUMS.txt；
+1. LanStream.exe、版本号和实际计算的 SHA-256；
 2. 杀软的报警名称与截图；
 3. 本文件（SECURITY.md）与项目地址；
 4. 说明：开源 GPL-3.0 屏幕镜像工具，未签名，用户自行签名。
@@ -58,15 +61,15 @@ Get-AuthenticodeSignature .\dist\LanStream.exe
 
 本项目不替用户签名。用户取得代码签名证书后，可按需执行（示例）：
 
-`cmd
+```cmd
 signtool sign /f your-cert.pfx /p YOUR_PASSWORD /tr http://timestamp.digicert.com /td sha256 /fd sha256 dist\LanStream.exe
-`
+```
 
 时间戳服务 URL 按证书供应商实际提供的值替换。
 
 ## 6. Npcap 说明
 
-- 官方来源：https://npcap.com/ 。仅 ETHER 模式需要；UDP 模式无需 Npcap、无需管理员。
+- ETHER 模式需要 Npcap 和管理员权限。NDI 模式加载 NDI 运行库。官方与备用入口见 [README](../README.md#可选依赖)。
 - 本机 system32\wpcap.dll、packet.dll 实测 Authenticode Status=Valid，Signer=CN=Nmap Software LLC, O=Nmap Software LLC, L=Beaverton, S=Oregon, C=US。
 - 这是第三方依赖的签名状态，**不代表本程序已签名**。
 
