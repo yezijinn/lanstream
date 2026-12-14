@@ -1,5 +1,15 @@
 # LanStream
 
+[自动化使用说明](docs/automation-guide.md) · [AI 配置提示词](docs/AI-AGENT-MCP.md)。两份文档内嵌到 EXE，更新后重新构建。测试档位最高 240 FPS。
+
+当前项目根为 E:/opencode/LanStream。只在 src 修改，运行 scripts/build.bat 输出 bin/LanStream.exe，签名构建使用 scripts/build-signed.ps1。参见 [103 调度与发射参数](../com.jinn.aim/docs/103-scheduler-profiles.md)。
+
+[设备评估入口与参数](../com.jinn.aim/docs/101-first-assessment.md) · 自动化 → 设备评估。独立时钟发包，按当前手机模型探测，长测后建议写回手机性能页。
+
+## com.jinn.aim 独立副本
+
+本目录独立构建。JPEG 编码与转发重新编码的最低质量为 70。DXJP 默认载荷 1200 B，INI 可指定 1400 B 或启用 Windows 逐帧批发。1400 B 需要新版手机接收端。分段失败时恢复逐包发送。 [本机测试配置与证据](../com.jinn.aim/docs/76-desktop-mobile-transport.md)
+
 LanStream 是 Windows 局域网画面传输工具。同一个 `LanStream.exe` 可以当发送端或接收端。发送端采集显示器中央的正方形区域，可发给另一台电脑、兼容的手机 APP，或本机监听的程序。接收端可以预览画面、将最新帧交给本机程序，或转发给其他接收软件。另有独立全屏 PNG 截图和 HzBox 动态测试窗口。
 
 ## 下载

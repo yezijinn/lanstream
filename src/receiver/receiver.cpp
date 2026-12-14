@@ -30,6 +30,7 @@
 #include <turbojpeg.h>
 #include "../common/ndi_receive.h"
 #include "../common/screenshot.h"
+#include "../common/jpeg_quality.h"
 
 #include "..\common\protocol.h"
 #include "..\common\errors.h"
@@ -308,7 +309,8 @@ static Config load_config(int argc, char* argv[]) {
     c.forward_obs = forwardFormat == "obs";
     c.forward_lstr = forwardFormat == "lstr";
     c.ndiSource = iniGet("Receiver", {"ndi_source"}, "");
-    c.quality = parseInt("Sender", "quality", iniGet("Sender", {"quality"}, "95"), 95, 1, 100);
+    c.quality = ether_stream::jpegQuality(
+        parseInt("Sender", "quality", iniGet("Sender", {"quality"}, "95"), 95, 1, 100));
     std::string sport = iniGet("Receiver", {"udp_forward_port", "UdpForwardPort"}, "");
     std::string scrop = iniGet("Sender", {"crop", "Crop"}, "640");
     c.forward_port = sport.empty()
@@ -986,7 +988,7 @@ static int runNdiReceiver(const Config& cfg) {
                     unsigned char* out = jpeg.data();
                     unsigned long len = capacity;
                     const int result = tjCompress2(encoder.get(), source, cfg.crop, stride, cfg.crop,
-                        TJPF_BGRA, &out, &len, TJSAMP_420, cfg.quality, TJFLAG_NOREALLOC);
+                        TJPF_BGRA, &out, &len, TJSAMP_420, ether_stream::jpegQuality(cfg.quality), TJFLAG_NOREALLOC);
                     ndi.release(frame);
                     if (result == 0) {
                         forward.send(out, len);

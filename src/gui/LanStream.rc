@@ -1,12 +1,15 @@
 ﻿// LanStream.rc - GUI resources: DPI awareness, execution level, version info
 // Pure ASCII to avoid rc.exe ANSI codepage decoding issues on zh-CN systems.
 #include <winver.h>
+#include "../common/release_version.h"
 
 1 ICON "lanstream.ico"
+301 RCDATA "..\\..\\docs\\automation-guide.md"
+302 RCDATA "..\\..\\docs\\AI-AGENT-MCP.md"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION    1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION    LANSTREAM_VERSION_NUM
+PRODUCTVERSION LANSTREAM_VERSION_NUM
 FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
 FILEFLAGS      VS_FF_DEBUG
@@ -23,12 +26,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "LanStream Project"
             VALUE "FileDescription",  "LanStream Desktop Screen Mirror"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      LANSTREAM_VERSION ".0"
             VALUE "InternalName",     "LanStream"
             VALUE "LegalCopyright",   "GPL-3.0"
             VALUE "OriginalFilename", "LanStream.exe"
             VALUE "ProductName",      "LanStream"
-            VALUE "ProductVersion",   "1.0.0.0"
+            VALUE "ProductVersion",   LANSTREAM_VERSION ".0"
         END
     END
     BLOCK "VarFileInfo"

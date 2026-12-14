@@ -36,9 +36,9 @@ if not defined SDKLIB (
 set "TJ=%ROOT%\third_party\libjpeg-turbo"
 set "EXTERNAL=/external:W0 /external:I"%SDKINC%" /external:I"%SDKINC%\um" /external:I"%SDKINC%\shared" /external:I"%TJ%\include""
 set "CXXFLAGS=/std:c++17 /EHsc /O2 /utf-8 /W4 /WX /MT /nologo /DNDEBUG /D_WIN32_WINNT=0x0A00 /D_WINSOCK_DEPRECATED_NO_WARNINGS"
-set "INCLUDES=/I"%ROOT%\src\common" /I"%TJ%\include" /I"%SDKINC%" /I"%SDKINC%\um" /I"%SDKINC%\shared""
+set "INCLUDES=/I"%ROOT%\src\common" /I"%ROOT%\src\automation" /I"%TJ%\include" /I"%SDKINC%" /I"%SDKINC%\um" /I"%SDKINC%\shared""
 set "LIBPATHS=/LIBPATH:"%TJ%\lib" /LIBPATH:"%SDKLIB%""
-set "LIBS=turbojpeg-static.lib d3d11.lib dxgi.lib dxguid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib user32.lib iphlpapi.lib gdi32.lib shell32.lib ole32.lib ws2_32.lib advapi32.lib comctl32.lib winmm.lib pdh.lib winhttp.lib"
+set "LIBS=turbojpeg-static.lib d3d11.lib dxgi.lib dxguid.lib d2d1.lib dwrite.lib dwmapi.lib windowscodecs.lib user32.lib iphlpapi.lib gdi32.lib shell32.lib ole32.lib ws2_32.lib advapi32.lib comctl32.lib winmm.lib pdh.lib winhttp.lib comdlg32.lib"
 set "SECLINK=/GUARD:CF /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA"
 
 if not exist "%ROOT%\bin" mkdir "%ROOT%\bin"
@@ -66,13 +66,28 @@ cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c hzbox.cpp /Fo:"%ROOT%\bin\hzbox.obj"
 if errorlevel 1 ( popd & echo [ERROR] hzbox.cpp compile failed & exit /b 1 )
 popd
 
+pushd "%ROOT%\src\automation"
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c mcp_client.cpp /Fo:"%ROOT%\bin\mcp_client.obj"
+if errorlevel 1 ( popd & echo [ERROR] mcp_client.cpp compile failed & exit /b 1 )
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c mcp_server.cpp /Fo:"%ROOT%\bin\mcp_server.obj"
+if errorlevel 1 ( popd & echo [ERROR] mcp_server.cpp compile failed & exit /b 1 )
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c target_scene.cpp /Fo:"%ROOT%\bin\target_scene.obj"
+if errorlevel 1 ( popd & echo [ERROR] target_scene.cpp compile failed & exit /b 1 )
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c calibrator.cpp /Fo:"%ROOT%\bin\calibrator.obj"
+if errorlevel 1 ( popd & echo [ERROR] calibrator.cpp compile failed & exit /b 1 )
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c tuner.cpp /Fo:"%ROOT%\bin\tuner.obj"
+if errorlevel 1 ( popd & echo [ERROR] tuner.cpp compile failed & exit /b 1 )
+cl %CXXFLAGS% %EXTERNAL% %INCLUDES% /c automation.cpp /Fo:"%ROOT%\bin\automation.obj"
+if errorlevel 1 ( popd & echo [ERROR] automation.cpp compile failed & exit /b 1 )
+popd
+
 pushd "%ROOT%\src\gui"
 rc /nologo /fo "%ROOT%\bin\LanStream.res" LanStream.rc
 if errorlevel 1 ( popd & echo [ERROR] resource compile failed & exit /b 1 )
-link /nologo /OUT:"%ROOT%\bin\LanStream.exe" /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:EMBED /MANIFESTINPUT:LanStream.manifest %SECLINK% %LIBPATHS% "%ROOT%\bin\gui.obj" "%ROOT%\bin\gui_main.obj" "%ROOT%\bin\sender.obj" "%ROOT%\bin\receiver.obj" "%ROOT%\bin\hzbox.obj" "%ROOT%\bin\LanStream.res" %LIBS%
+link /nologo /OUT:"%ROOT%\bin\LanStream.exe" /SUBSYSTEM:WINDOWS /MACHINE:X64 /MANIFEST:EMBED /MANIFESTINPUT:LanStream.manifest %SECLINK% %LIBPATHS% "%ROOT%\bin\gui.obj" "%ROOT%\bin\gui_main.obj" "%ROOT%\bin\sender.obj" "%ROOT%\bin\receiver.obj" "%ROOT%\bin\hzbox.obj" "%ROOT%\bin\mcp_client.obj" "%ROOT%\bin\mcp_server.obj" "%ROOT%\bin\target_scene.obj" "%ROOT%\bin\calibrator.obj" "%ROOT%\bin\tuner.obj" "%ROOT%\bin\automation.obj" "%ROOT%\bin\LanStream.res" %LIBS%
 if errorlevel 1 ( popd & echo [ERROR] LanStream.exe link failed & exit /b 1 )
 popd
 
-del /q "%ROOT%\bin\gui.obj" "%ROOT%\bin\gui_main.obj" "%ROOT%\bin\sender.obj" "%ROOT%\bin\receiver.obj" "%ROOT%\bin\hzbox.obj" "%ROOT%\bin\LanStream.res" "%ROOT%\bin\hzbox.obj" 2>nul
+del /q "%ROOT%\bin\gui.obj" "%ROOT%\bin\gui_main.obj" "%ROOT%\bin\sender.obj" "%ROOT%\bin\receiver.obj" "%ROOT%\bin\hzbox.obj" "%ROOT%\bin\mcp_client.obj" "%ROOT%\bin\mcp_server.obj" "%ROOT%\bin\target_scene.obj" "%ROOT%\bin\calibrator.obj" "%ROOT%\bin\tuner.obj" "%ROOT%\bin\automation.obj" "%ROOT%\bin\LanStream.res" 2>nul
 echo [OK] Built bin\LanStream.exe (single exe, no separate sender.exe / receiver.exe).
 exit /b 0

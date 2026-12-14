@@ -101,9 +101,15 @@ public:
         return true;
     }
 
+    bool setSegmentationSize(DWORD size) {
+        return sock_ != INVALID_SOCKET &&
+            ::setsockopt(sock_, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
+                         reinterpret_cast<const char*>(&size), sizeof(size)) == 0;
+    }
+
     bool sendTo(const std::string& ip, uint16_t port,
                 const unsigned char* data, size_t len,
-                es::err::RateState& rate) {
+                es::err::RateState& rate, unsigned char* header=nullptr, size_t headerBytes=0) {
         if (sock_ == INVALID_SOCKET || !data || len == 0) return false;
         if (len > 65507u) {
             es::err::logRate(rate,
@@ -126,10 +132,17 @@ public:
             cachedIp_ = ip;
         }
         remote_.sin_port = ::htons(port);
-        int rc = ::sendto(sock_, reinterpret_cast<const char*>(data),
-                          static_cast<int>(len), 0,
-                          reinterpret_cast<const sockaddr*>(&remote_),
-                          sizeof(remote_));
+        int rc;
+        if (header && headerBytes && headerBytes<len) {
+            WSABUF parts[2] = {{static_cast<ULONG>(headerBytes),reinterpret_cast<char*>(header)},
+                {static_cast<ULONG>(len-headerBytes),reinterpret_cast<char*>(const_cast<unsigned char*>(data))}};
+            DWORD sent=0;
+            rc=::WSASendTo(sock_,parts,2,&sent,0,reinterpret_cast<const sockaddr*>(&remote_),
+                           sizeof(remote_),nullptr,nullptr)==0 ? static_cast<int>(sent) : SOCKET_ERROR;
+        } else {
+            rc=::sendto(sock_,reinterpret_cast<const char*>(data),static_cast<int>(len),0,
+                        reinterpret_cast<const sockaddr*>(&remote_),sizeof(remote_));
+        }
         if (rc != static_cast<int>(len)) {
             int wsa = WSAGetLastError();
             es::err::logRate(rate,

@@ -1,7 +1,13 @@
 // gui_main.cpp - LanStream 桌面端 GUI：Win32 窗口 + Direct2D/DirectWrite 自绘
 #include "gui.h"
+#include "../common/release_version.h"
+#include "../automation/automation.h"
+#include "../automation/desktop_jobs.h"
+
+#include <commdlg.h>
 #include "desktop_screenshot.h"
 #include "../common/protocol.h"
+#include "../common/jpeg_quality.h"
 #include "../common/ndi_receive.h"
 #include "update_check.h"
 
@@ -90,6 +96,10 @@ enum {
 // 向导字段 ID（与设置字段分开，避免共用 text 映射）
 enum { W_ROLE = 100, W_PROTOCOL, W_ADAPTER, W_PEER_IP, W_PEER_MAC, W_LISTEN };
 enum { F_SHOT_DIR = 150, F_SHOT_INTERVAL };
+enum {
+    F_AUTO_HOST = 620, F_AUTO_PORT, F_AUTO_TOKEN, F_AUTO_SRV_PORT, F_AUTO_SRV_TOKEN,
+    F_AUTO_IMAGE
+};
 
 // 控件命令 ID
 enum {
@@ -114,7 +124,14 @@ enum {
     CMD_NDI_OBS, CMD_NDI_LSTR, CMD_NDI_PREVIEW,
     CMD_SHOT_TAB = 480, CMD_SHOT_SENDER, CMD_SHOT_RECEIVER, CMD_SHOT_INPUT, CMD_SHOT_SAVE, CMD_SHOT_START,
     CMD_SHOT_OPEN_DIR,
-    CMD_WIZ_ADAPTER = 500
+    CMD_WIZ_ADAPTER = 500,
+CMD_TAB_AUTO = 600, CMD_AUTO_CONNECT, CMD_AUTO_DISCONNECT,
+CMD_AUTO_SERVER_START, CMD_AUTO_SERVER_STOP, CMD_AUTO_SAVE, CMD_AUTO_BROWSE,
+CMD_AUTO_TARGET_OPEN, CMD_AUTO_TARGET_CLOSE,
+CMD_AUTO_MOTION_STATIC, CMD_AUTO_MOTION_JUMP, CMD_AUTO_MOTION_DRIFT,
+CMD_AUTO_MOTION_RUN, CMD_AUTO_MOTION_FLY,
+CMD_AUTO_CALIBRATE, CMD_AUTO_TUNE_START, CMD_AUTO_TUNE_STOP,
+CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY
 };
 
 static FieldDef g_fields[] = {
@@ -128,7 +145,7 @@ static FieldDef g_fields[] = {
     // GUI 过窄会让向导保存的值被引擎拒绝或无法使用文档化的巨型帧/低帧率配置。
     {F_CROP, L"裁剪宽度", L"16-4096", 16, 4096},
     {F_FPS, L"帧率", L"0-1000", 0, 1000},
-    {F_QUALITY, L"质量", L"1-100", 1, 100},
+    {F_QUALITY, L"质量", L"70-100", ether_stream::kMinimumJpegQuality, 100},
     {F_PAYLOAD, L"分片大小", L"64-9000", 64, 9000},
     {F_UDP_RAW, L"UDP 原始模式", L"0/1", 0, 1},
     {F_LISTEN_PORT, L"监听端口", L"1-65535", 1, 65535},
@@ -198,6 +215,9 @@ struct App {
     ConfigData cfg;
     EngineProcess engine;
     Preview preview;
+    std::unique_ptr<automation::DesktopJobs> jobs;
+    automation::Automation automation;
+
     std::vector<DiagResult> diags;
     unsigned tickCount = 0;
     float logScroll = 0;           // 日志横向滚动偏移（物理像素），不截断任何行
@@ -208,6 +228,7 @@ struct App {
     bool logDragging = false;      // 日志滚动条拖动中
     AppError lastError;
     bool errorModal = false;       // 应用内暗色错误弹窗；不阻塞引擎
+    int guidePage = -1;
     bool infoModal = false;        // 应用内暗色说明弹窗（关于）
     std::future<UpdateResult> updateFuture;
     enum class UpdateState { Idle, Checking, UpToDate, Available, NetworkError };
@@ -246,6 +267,7 @@ static void showError(App& a, const AppError& e) {
 
 static void showInfo(App& a, const std::wstring& title, const std::wstring& body) {
     finishEdit(a);
+    a.guidePage = -1;
     a.infoTitle = title;
     a.infoBody = body;
     a.infoModal = true;
@@ -475,6 +497,12 @@ static void syncTextFromConfig(App& a) {
     put(F_LISTEN_PORT, std::to_string(a.cfg.listenPort));
     put(F_FWD_IP, a.cfg.forwardIp);
     put(F_FWD_PORT, std::to_string(a.cfg.forwardPort));
+    a.text[F_AUTO_HOST] = utf8ToWide(a.ini.get("Automation", "phone_host", "192.168.1.34"));
+    a.text[F_AUTO_PORT] = utf8ToWide(a.ini.get("Automation", "phone_port", "8765"));
+    a.text[F_AUTO_TOKEN] = utf8ToWide(a.ini.get("Automation", "phone_token", ""));
+    a.text[F_AUTO_SRV_PORT] = utf8ToWide(a.ini.get("Automation", "mcp_port", "8791"));
+    a.text[F_AUTO_SRV_TOKEN] = utf8ToWide(a.ini.get("Automation", "mcp_token", ""));
+    a.text[F_AUTO_IMAGE] = utf8ToWide(a.ini.get("Automation", "target_image", ""));
 }
 
 static bool collectSettings(App& a, ConfigData& out, AppError& err) {
@@ -539,7 +567,7 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
     out.port = _wtoi(a.text[F_SENDER_PORT].c_str());
     out.crop = _wtoi(a.text[F_CROP].c_str());
     out.fps = _wtoi(a.text[F_FPS].c_str());
-    out.quality = _wtoi(a.text[F_QUALITY].c_str());
+    out.quality = ether_stream::jpegQuality(_wtoi(a.text[F_QUALITY].c_str()));
     out.maxPayload = _wtoi(a.text[F_PAYLOAD].c_str());
     out.udpRaw = _wtoi(a.text[F_UDP_RAW].c_str());
     out.listenPort = _wtoi(a.text[F_LISTEN_PORT].c_str());
@@ -575,12 +603,12 @@ static void drawTabs(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     box(rt, a.brush.Get(), scaled(a, 0, 48, 1280, 44), C_SURFACE, 0);
     struct T { const wchar_t* name; int id; };
-    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"HzBox", CMD_HZBOX}, {L"截图", CMD_SHOT_TAB}, {L"设置", CMD_TAB_SET}};
+    T tabs[] = {{L"运行", CMD_TAB_RUN}, {L"诊断", CMD_TAB_DIAG}, {L"HzBox", CMD_HZBOX}, {L"截图", CMD_SHOT_TAB}, {L"设置", CMD_TAB_SET}, {L"自动化", CMD_TAB_AUTO}};
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(tabs)); ++i) {
         D2D_RECT_F r = scaled(a, 20 + i * 110, 52, 100, 36);
         bool sel = (i == 0 && a.tab == 0) || (i == 1 && a.tab == 1) ||
                    (i == 2 && a.hzboxProcess && !a.hzboxClosePending) || (i == 3 && a.tab == 3) ||
-                   (i == 4 && a.tab == 2);
+                   (i == 4 && a.tab == 2) || (i == 5 && a.tab == 4);
         button(a, r, tabs[i].name, tabs[i].id, sel ? C_PRIMARY : C_SURFACE2, true, sel);
     }
 }
@@ -621,7 +649,8 @@ static ConfigData selectedConfig(const App& a) {
             cfg.senderProtocol = a.ini.get("Sender", "standard_protocol", cfg.senderProtocol);
             cfg.targetIp = a.ini.get("Sender", "standard_target_ip", cfg.targetIp);
             cfg.port = std::atoi(a.ini.get("Sender", "standard_port", std::to_string(cfg.port)).c_str());
-            cfg.quality = std::atoi(a.ini.get("Sender", "standard_quality", std::to_string(cfg.quality)).c_str());
+            cfg.quality = ether_stream::jpegQuality(
+                std::atoi(a.ini.get("Sender", "standard_quality", std::to_string(cfg.quality)).c_str()));
             cfg.udpRaw = std::atoi(a.ini.get("Sender", "standard_udp_raw", "0").c_str());
         }
     } else if (a.ndiReceivePanel) {
@@ -1078,7 +1107,7 @@ static void drawWizard(App& a) {
                !sender ? C_SELECT : C_SURFACE2, true, !sender, a.fBody.Get());
         selectionOutline(a, r, !sender, C_PRIMARY_TEXT);
         lineText(a, a.fSmall.Get(), L"当前选择：" + std::wstring(sender ? L"发送端" : L"接收端") +
-                 L"（两台电脑必须一个发送、一个接收）",
+                 L"（给手机发画面选发送端，手机就是接收端）",
                  212, 468, C_PRIMARY_TEXT);
         lineText(a, a.fSmall.Get(), L"下一步：选择连接方式", 212, 498, C_TEXT2);
     } else if (a.wizardStep == 2) {
@@ -1094,7 +1123,7 @@ static void drawWizard(App& a) {
                !ether ? C_SELECT : C_SURFACE2, true, !ether, a.fBody.Get());
         selectionOutline(a, u, !ether, C_PRIMARY_TEXT);
         lineText(a, a.fSmall.Get(), ether ? L"网线直连：两台电脑都要安装 Npcap。请选择插着网线的网卡。"
-                                          : L"推荐 UDP：两台设备连接同一路由器。请选择正在联网的网卡。",
+                                          : L"给手机发画面选 UDP。选择联网的网卡，接收端 IPv4 填手机显示的地址。",
                  220, 276, C_TEXT2);
         const auto& adapters = a.wizardAdapters;
         const std::wstring selGuid = a.text[W_ADAPTER];
@@ -1132,7 +1161,7 @@ static void drawWizard(App& a) {
     } else if (a.wizardStep == 3) {
         lineText(a, a.fHead.Get(), L"3. 设置画面和传输参数", 212, 180, C_TEXT);
         const int ids[] = {F_SENDER_PORT, F_CROP, F_FPS, F_QUALITY, F_PAYLOAD};
-        const wchar_t* labels[] = {L"发送端口（和接收端一致）", L"画面尺寸（双方一致）", L"每秒帧数（0 为不限）", L"画质（1–100）", L"分片大小（普通网络填 1200）"};
+        const wchar_t* labels[] = {L"发送端口（和接收端一致）", L"画面尺寸（双方一致）", L"每秒帧数（0 为不限）", L"画质（70–100）", L"分片大小（普通网络填 1200）"};
         for (int i=0; i<5; ++i) {
             if (!wizardIsSender(a) && i != 1) continue;
             int y=220+i*54;
@@ -1141,7 +1170,7 @@ static void drawWizard(App& a) {
             inputBox(a, scaled(a, 560, y, 200, 34), ids[i], labels[i], !a.wizardMsg.empty() && !fieldValid(f,a.text[ids[i]]));
             lineText(a, a.fSmall.Get(), f.unit, 780, static_cast<float>(y+7), C_TEXT2);
         }
-        lineText(a, a.fSmall.Get(), L"不确定时可保留现有数值；更多高级选项可在设置页修改。", 220, 510, C_TEXT2);
+        lineText(a, a.fSmall.Get(), L"发给手机时，画面尺寸填模型宽度，发送端口填手机画面端口。", 220, 510, C_TEXT2);
     } else if (a.wizardStep == 4) {
         // 标题 fHead 在 y=180、高约 20；摘要整体下移，起点 216、每行 36。
         lineText(a, a.fHead.Get(), L"4. 检查并保存", 212, 180, C_TEXT);
@@ -1155,8 +1184,9 @@ static void drawWizard(App& a) {
         line(252, L"连接方式", proto);
         line(288, L"网卡 GUID", a.text[W_ADAPTER].empty() ? L"自动选择" : a.text[W_ADAPTER]);
         if (wizardIsSender(a)) {
-            line(324, L"对端 IP", a.text[W_PEER_IP]);
-            line(360, L"对端 MAC", a.text[W_PEER_MAC]);
+            const bool udp=a.text[W_PROTOCOL]==L"udp";
+            line(324, udp?L"接收端 IPv4":L"接收端 MAC", a.text[udp?W_PEER_IP:W_PEER_MAC]);
+            line(360, L"尺寸与端口",a.text[F_CROP]+L" px  /  "+a.text[F_SENDER_PORT]);
         } else {
             line(324, L"监听端口", a.text[W_LISTEN]);
         }
@@ -1166,7 +1196,7 @@ static void drawWizard(App& a) {
         outline(rt, a.brush.Get(), warn, C_WARNING);
         // 提示拆成两行短句，960 下按 9px 字体也不会挤出卡片右边界。
         lineText(a, a.fSmall.Get(),
-                 L"保存后可在运行页点击“开始”。",
+                 wizardIsSender(a) && a.text[W_PROTOCOL]==L"udp" ? L"发给 tflite 手机端时，保存后在运行页选「专用 UDP（DXJP）」，核对地址再开始。" : L"保存后可在运行页点击“开始”。",
                  236, 428, C_WARNING);
         lineText(a, a.fSmall.Get(),
                  L"点击“取消”可返回当前配置。",
@@ -1209,12 +1239,61 @@ static void drawErrorModal(App& a) {
     button(a, scaled(a, 836, 564, 180, 48), L"知道了", CMD_CLOSE_ERROR, C_PRIMARY);
 }
 
+static std::wstring embeddedMarkdown(int id) {
+    auto module = GetModuleHandleW(nullptr);
+    auto resource = FindResourceW(module, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
+    if (!resource) return {};
+    auto data = static_cast<const char*>(LockResource(LoadResource(module, resource)));
+    if (!data) return {};
+    auto value = utf8ToWide(std::string(data, SizeofResource(module, resource)));
+    value.erase(std::remove(value.begin(), value.end(), L'\r'), value.end());
+    if (!value.empty() && value.front()==0xfeff) value.erase(0,1);
+    return value;
+}
+
+static const std::vector<std::pair<std::wstring,std::wstring>>& guidePages() {
+    static const auto pages=[] {
+        std::vector<std::pair<std::wstring,std::wstring>> result;
+        auto text=embeddedMarkdown(301);
+        size_t start=0;
+        while(text.compare(start,3,L"## ")==0){
+            auto end=text.find(L'\n',start);
+            if(end==std::wstring::npos) break;
+            auto next=text.find(L"\n## ",end);
+            result.emplace_back(text.substr(start+3,end-start-3),text.substr(end+1,next-end-1));
+            if(next==std::wstring::npos) break;
+            start=next+1;
+        }
+        return result;
+    }();
+    return pages;
+}
+
+static void openGuide(App& a,int page){
+    const auto& pages=guidePages();
+    if(page<0 || static_cast<size_t>(page)>=pages.size())return;
+    const auto& entry=pages[page];
+    showInfo(a,L"自动化使用说明   "+std::to_wstring(page+1)+L"/"+std::to_wstring(pages.size())+L"    "+entry.first,entry.second);
+    a.guidePage=page;
+}
+
 static void drawInfoModal(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     box(rt, a.brush.Get(),
         D2D1::RectF(0.0f, 0.0f, static_cast<float>(a.w), static_cast<float>(a.h)),
         D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.62f), 0);
     a.regions.clear();
+    if(a.guidePage>=0){
+        card(a,scaled(a,210,128,860,534),L"");
+        lineText(a,a.fTitle.Get(),a.infoTitle,238,151,C_TEXT);
+        drawText(rt,a.fHead.Get(),a.brush.Get(),a.infoBody,scaled(a,238,198,804,378),C_TEXT,
+                 DWRITE_TEXT_ALIGNMENT_LEADING,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        button(a,scaled(a,238,596,115,40),L"上一页",CMD_HELP_PREV,C_SURFACE2,a.guidePage>0);
+        button(a,scaled(a,365,596,115,40),L"下一页",CMD_HELP_NEXT,C_PRIMARY,
+               static_cast<size_t>(a.guidePage+1)<guidePages().size());
+        button(a,scaled(a,927,596,115,40),L"关闭",CMD_CLOSE_INFO,C_SURFACE2);
+        return;
+    }
     D2D_RECT_F m = scaled(a, 320, 150, 640, 460);
     card(a, m, L"");
     lineText(a, a.fTitle.Get(), a.infoTitle, m.left / a.sx + 24, m.top / a.sy + 20, C_TEXT);
@@ -1236,10 +1315,10 @@ struct TutorialTopic {
 };
 
 static constexpr TutorialTopic kTutorial[] = {
-    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n先用普通 UDP 和 800 字节分片；确认画面正常后，再按需要调整。"},
+    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n发给 tflite 手机端，请选「专用 UDP（DXJP）」或 NDI。选择专用 UDP 时自动分包，无需手填分片。"},
     {L"常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
-    {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n可先试 416、画质 95、30 帧；确认流畅后再提高帧率。两种手机模式都支持时可优先选此模式。"},
-    {L"OBS UDP", L"适合接收端明确支持 OBS UDP 的情况。先在手机 APP 中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\n先试 416、画质 95、30 帧；卡顿时先降低帧率或画质。接收端不支持此协议时无法显示。"},
+    {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n裁剪宽度必须等于手机模型宽度。比如 320 × 320 模型就填 320。可先用画质 88、60 帧，确认能推理后再提高帧率。"},
+    {L"OBS UDP", L"适合接收端明确支持 OBS UDP 的情况。先在手机 APP 中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\ntflite 手机端不接收 OBS UDP，请改选「专用 UDP（DXJP）」。其他接收端请按实际要求设置尺寸。"},
     {L"ETHER 直连", L"ETHER 适合两台电脑用网线直接连接。两边都要安装 Npcap，并以管理员身份运行程序。\n\n设置里选择各自接网线的网卡；发送端填写接收电脑网卡的 MAC 地址。先启动接收端，再启动发送端。\n\n普通路由器不会转发这种数据。拿不准时，建议先用普通 UDP。"},
     {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 800。"},
     {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿可降低帧率、画质或尺寸；测帧率时请播放动态画面。"},
@@ -1360,6 +1439,152 @@ static void drawScreenshotPage(App& a) {
                  42, 634, C_TEXT2);
 }
 
+static bool saveAutomationSettings(App& a, AppError& err) {
+    a.ini.set("Automation", "phone_host", wideToUtf8(a.text[F_AUTO_HOST]));
+    a.ini.set("Automation", "phone_port", wideToUtf8(a.text[F_AUTO_PORT]));
+    a.ini.set("Automation", "phone_token", wideToUtf8(a.text[F_AUTO_TOKEN]));
+    a.ini.set("Automation", "mcp_port", wideToUtf8(a.text[F_AUTO_SRV_PORT]));
+    a.ini.set("Automation", "mcp_token", wideToUtf8(a.text[F_AUTO_SRV_TOKEN]));
+    a.ini.set("Automation", "target_image", wideToUtf8(a.text[F_AUTO_IMAGE]));
+    if (!a.ini.save(err)) return false;
+    return true;
+}
+
+static void browseTargetImage(App& a) {
+    wchar_t file[MAX_PATH] = L"";
+    const std::wstring current = a.text.count(F_AUTO_IMAGE) ? a.text[F_AUTO_IMAGE] : L"";
+    if (!current.empty()) wcsncpy_s(file, current.c_str(), _TRUNCATE);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = a.hwnd;
+    ofn.lpstrFilter = L"图片\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0所有文件\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) a.text[F_AUTO_IMAGE] = file;
+}
+
+static void drawAutomationPage(App& a) {
+    using automation::Automation;
+    card(a, scaled(a, 20, 104, 1240, 286), L"连接手机（第一行） · 电脑 AI 服务（第二行，选用）");
+    lineText(a, a.fSmall.Get(), L"手机 IP", 42, 151, C_TEXT2);
+    inputBox(a, scaled(a, 118, 144, 210, 30), F_AUTO_HOST, L"手机 IP");
+    lineText(a, a.fSmall.Get(), L"端口", 342, 151, C_TEXT2);
+    inputBox(a, scaled(a, 386, 144, 76, 30), F_AUTO_PORT, L"端口");
+    lineText(a, a.fSmall.Get(), L"令牌", 478, 151, C_TEXT2);
+    inputBox(a, scaled(a, 530, 144, 244, 30), F_AUTO_TOKEN, L"Token");
+    button(a, scaled(a, 788, 144, 120, 30), L"连接手机", CMD_AUTO_CONNECT, C_PRIMARY);
+    button(a, scaled(a, 918, 144, 120, 30), L"断开", CMD_AUTO_DISCONNECT, C_SURFACE2);
+    button(a, scaled(a, 1048, 144, 190, 30), L"保存设置", CMD_AUTO_SAVE, C_SURFACE2);
+
+    button(a,scaled(a,918,222,120,30),L"使用说明",CMD_HELP_AUTO,C_SURFACE2);
+    button(a,scaled(a,1048,222,190,30),L"复制 AI 提示词",CMD_AGENT_COPY,C_PRIMARY);
+    const std::wstring phone = utf8ToWide(a.automation.phoneSummary());
+    lineText(a, a.fSmall.Get(), L"手机状态：" + phone + L"（收到工具 " +
+             std::to_wstring(a.automation.toolCount()) + L" 个）", 42, 185,
+             a.automation.phoneConnected() ? C_SUCCESS_TEXT : C_TEXT2);
+
+    lineText(a, a.fSmall.Get(), L"电脑端口", 42, 229, C_TEXT2);
+    inputBox(a, scaled(a, 118, 222, 90, 30), F_AUTO_SRV_PORT, L"MCP 端口");
+    lineText(a, a.fSmall.Get(), L"令牌", 226, 229, C_TEXT2);
+    inputBox(a, scaled(a, 278, 222, 300, 30), F_AUTO_SRV_TOKEN, L"MCP Token");
+    button(a, scaled(a, 592, 222, 130, 30), L"启动服务", CMD_AUTO_SERVER_START, C_PRIMARY);
+    button(a, scaled(a, 732, 222, 130, 30), L"停止服务", CMD_AUTO_SERVER_STOP, C_SURFACE2);
+    lineText(a, a.fSmall.Get(), L"桌面 MCP：" + utf8ToWide(a.automation.serverUrl()), 42, 264,
+             a.automation.serverRunning() ? C_SUCCESS_TEXT : C_TEXT2);
+    lineText(a, a.fSmall.Get(), a.automation.serverRunning()
+             ? L"空 Token 仅监听本机，设置 Token 后可用局域网联调。"
+             : L"空 Token 仅监听本机，设置 Token 后可用局域网联调。", 42, 292, C_TEXT2);
+
+    lineText(a, a.fSmall.Get(), L"\u9f20\u6807\u76d2\u5b50", 42, 326, C_TEXT);
+    button(a, scaled(a, 132, 312, 96, 28), L"\u68c0\u6d4b", CMD_AUTO_MOUSE_SCAN, C_SURFACE2);
+    button(a, scaled(a, 236, 312, 130, 28), L"\u8fde\u63a5 MAKCU", CMD_AUTO_MOUSE_CONNECT, C_PRIMARY);
+    button(a, scaled(a, 374, 312, 76, 28), L"\u65ad\u5f00", CMD_AUTO_MOUSE_DISCONNECT, C_SURFACE2);
+    button(a, scaled(a, 458, 312, 110, 28), L"\u6d4b\u8bd5\u53f3\u79fb", CMD_AUTO_MOUSE_TEST, C_SURFACE2);
+    lineText(a, a.fSmall.Get(), a.automation.mouseSummary(), 578, 320, C_TEXT2);
+
+    const bool flush=a.ini.get("Sender","gpu_flush","0")=="1";
+    const bool busy=a.jobs && a.jobs->active();
+    button(a,scaled(a,680,261,160,28),flush?L"GPU 提前提交：开":L"GPU 提前提交：关",
+           CMD_GPU_FLUSH,flush?C_PRIMARY:C_SURFACE2,!busy && !a.engine.running());
+    button(a,scaled(a,850,261,228,28),L"全部模型 × 画质 × 帧率",CMD_MATRIX,C_PRIMARY,!busy);
+    button(a,scaled(a,1088,261,150,28),L"取消测试",CMD_MATRIX_STOP,C_SURFACE2,a.jobs && a.jobs->testRunning());
+    const bool boost=a.ini.get("Sender","gpu_boost","0")=="1";
+    button(a,scaled(a,680,294,200,26),boost?L"NVIDIA Boost：开":L"NVIDIA Boost：关",
+           CMD_GPU_BOOST,boost?C_PRIMARY:C_SURFACE2,!busy && !a.engine.running());
+    lineText(a,a.fSmall.Get(),L"UDP 每组 12 秒 · 报告 logs/matrix-*",893,298,C_TEXT2);
+    const int baseY = 404;
+    card(a, scaled(a, 20, baseY, 600, 340), L"目标场景与校准");
+    inputBox(a, scaled(a, 42, baseY + 44, 400, 30), F_AUTO_IMAGE, L"目标图片");
+    button(a, scaled(a, 452, baseY + 44, 90, 30), L"浏览", CMD_AUTO_BROWSE, C_SURFACE2);
+    button(a, scaled(a, 42, baseY + 86, 130, 30), L"打开目标", CMD_AUTO_TARGET_OPEN, C_PRIMARY);
+    button(a, scaled(a, 182, baseY + 86, 130, 30), L"关闭目标", CMD_AUTO_TARGET_CLOSE, C_SURFACE2);
+    button(a, scaled(a, 42, baseY + 128, 96, 30), L"静止", CMD_AUTO_MOTION_STATIC, C_SURFACE2);
+    button(a, scaled(a, 146, baseY + 128, 96, 30), L"跳跃", CMD_AUTO_MOTION_JUMP, C_SURFACE2);
+    button(a, scaled(a, 250, baseY + 128, 96, 30), L"飘飞", CMD_AUTO_MOTION_FLY, C_SURFACE2);
+    button(a, scaled(a, 354, baseY + 128, 96, 30), L"跑动", CMD_AUTO_MOTION_RUN, C_SURFACE2);
+    button(a, scaled(a, 458, baseY + 128, 96, 30), L"环绕", CMD_AUTO_MOTION_DRIFT, C_SURFACE2);
+    button(a, scaled(a, 42, baseY + 170, 180, 30), L"校准鼠标盒子", CMD_AUTO_CALIBRATE, C_PRIMARY);
+    lineText(a, a.fSmall.Get(), a.automation.calibrating() ? L"校准中…"
+             : L"请先在手机关闭输出。校准时保持鼠标静止。", 42, baseY + 212, C_TEXT2);
+    button(a,scaled(a,428,baseY+270,152,30),L"设备评估",CMD_ASSESS,C_PRIMARY);
+    button(a,scaled(a,42,baseY+270,180,30),L"双帧率试调",CMD_KM_TUNE,C_PRIMARY);
+    lineText(a,a.fSmall.Get(),L"先停推理 · Esc 停止",238,baseY+285,C_TEXT2);
+    const automation::json::Value cal = a.automation.calibration();
+    if (cal.at("ok").asBool(false)) {
+        wchar_t line[256];
+        swprintf_s(line, L"X %.3f px/单位  Y %.3f px/单位  残差 %.1f/%.1f%s",
+                   cal.at("pixelsPerUnitX").asDouble(), cal.at("pixelsPerUnitY").asDouble(),
+                   cal.at("residualX").asDouble(), cal.at("residualY").asDouble(),
+                   cal.at("acceleration").asBool(false) ? L"  有加速" : L"");
+        lineText(a, a.fSmall.Get(), line, 42, baseY + 238, C_SUCCESS_TEXT);
+    }
+
+    card(a, scaled(a, 640, baseY, 620, 340), L"自动调参 ·「试调并推荐」需先启动手机推理");
+    button(a, scaled(a, 662, baseY + 44, 140, 32), L"试调并推荐", CMD_AUTO_TUNE_START, C_PRIMARY,
+           !a.automation.tuning());
+    button(a, scaled(a, 812, baseY + 44, 140, 32), L"停止本组试调", CMD_AUTO_TUNE_STOP, C_SURFACE2,
+           a.automation.tuning());
+    button(a,scaled(a,966,baseY+44,137,32),L"144/165 闭环",CMD_BENCH,C_PRIMARY);
+    button(a,scaled(a,1110,baseY+44,130,32),L"实体松键",CMD_RELEASE_CHECK,C_SURFACE2);
+    button(a,scaled(a,236,baseY+170,142,30),L"连接 KMBoxNet",CMD_KM,C_PRIMARY);
+    button(a,scaled(a,388,baseY+170,166,30),L"240 FPS 吞吐",CMD_RATE,C_SURFACE2);
+    button(a,scaled(a,968,baseY+87,265,28),L"三模式对照 165 / 240",CMD_MODES,C_SURFACE2);
+    const automation::json::Value tune = a.automation.tuningStatus();
+    const auto phase=tune.at("phase").asString("idle");
+    std::wstring summary=phase=="starting"?L"正在检查手机":phase=="running"?L"正在试调":
+        phase=="failed"?L"试调失败，请看下方日志":phase=="stopped"?L"已停止，未发送":
+        phase=="partial"?L"部分失败，仅供参考，未发送":
+        phase=="done"?(tune.at("storedOnPhone").asBool()?L"手机已保存，待确认应用":L"手机未确认保存，请查日志"):L"等待开始";
+    if(phase=="running")summary+=L"  "+std::to_wstring(tune.at("progress").asInt(0))+L"/"+std::to_wstring(tune.at("total").asInt(0));
+    lineText(a,a.fSmall.Get(),summary,662,baseY+90,C_TEXT2);
+    if (tune.at("bestOk").asBool(false)) {
+        const automation::json::Value& best = tune.at("best");
+        wchar_t line[256];
+        swprintf_s(line, L"倍率 %.2f  半径比例 %.2f  单次上限 %.0f  KP %.2f  KD %.3f",
+                   best.at("sens").asDouble(), best.at("range").asDouble(),
+                   best.at("outputMax").asDouble(), best.at("kp").asDouble(), best.at("kd").asDouble());
+        lineText(a, a.fSmall.Get(), line, 662, baseY + 118, C_TEXT);
+        swprintf_s(line, L"平均误差 %.1f px  P95 %.1f  越过目标 %.1f  评分 %.1f",
+                   tune.at("bestMeanError").asDouble(), tune.at("bestP95Error").asDouble(),
+                   tune.at("overshoot").asDouble(), tune.at("bestScore").asDouble());
+        lineText(a, a.fSmall.Get(), line, 662, baseY + 146, C_SUCCESS_TEXT);
+    }
+    lineText(a, a.fHead.Get(), L"最近日志", 662, baseY + 186, C_TEXT);
+    std::wstring log = a.automation.logs(6);
+    float y = static_cast<float>(baseY + 214);
+    std::size_t start = 0;
+    while (start < log.size() && y < static_cast<float>(baseY + 330)) {
+        const std::size_t end = log.find(L'\n', start);
+        const std::wstring line = log.substr(start, end == std::wstring::npos ? std::wstring::npos
+                                                                             : end - start);
+        if (!line.empty()) lineText(a, a.fSmall.Get(), line, 662, y, C_TEXT2);
+        if (end == std::wstring::npos) break;
+        start = end + 1;
+        y += 18.0f;
+    }
+}
+
 static void render(App& a) {
     a.regions.clear();
     ID2D1RenderTarget* rt = a.rt.Get();
@@ -1370,6 +1595,7 @@ static void render(App& a) {
     if (a.tab == 0) drawRunPage(a);
     else if (a.tab == 1) drawDiagPage(a);
     else if (a.tab == 3) drawScreenshotPage(a);
+    else if (a.tab == 4) drawAutomationPage(a);
     else drawSettingsPage(a);
     drawStatusBar(a);
     if (a.wizardActive) drawWizard(a);
@@ -1430,7 +1656,7 @@ static void wizardApply(App& a) {
     AppError err;
     ConfigData cfg = a.cfg;
     cfg.crop = _wtoi(a.text[F_CROP].c_str());
-    if (wizardIsSender(a)) { cfg.port=_wtoi(a.text[F_SENDER_PORT].c_str()); cfg.fps=_wtoi(a.text[F_FPS].c_str()); cfg.quality=_wtoi(a.text[F_QUALITY].c_str()); cfg.maxPayload=_wtoi(a.text[F_PAYLOAD].c_str()); }
+    if (wizardIsSender(a)) { cfg.port=_wtoi(a.text[F_SENDER_PORT].c_str()); cfg.fps=_wtoi(a.text[F_FPS].c_str()); cfg.quality=ether_stream::jpegQuality(_wtoi(a.text[F_QUALITY].c_str())); cfg.maxPayload=_wtoi(a.text[F_PAYLOAD].c_str()); }
     cfg.role = wizardIsSender(a) ? "sender" : "receiver";
     cfg.senderProtocol = wideToUtf8(a.text[W_PROTOCOL].empty() ? L"ether" : a.text[W_PROTOCOL]);
     cfg.receiverProtocol = cfg.senderProtocol;
@@ -1599,7 +1825,7 @@ static bool savePhoneSettings(App& a, AppError& err) {
             updated.set("Sender", "protocol", "udp");
             updated.set("Sender", "target_ip", wideToUtf8(a.text[F_TARGET_IP]));
             updated.set("Sender", "port", wideToUtf8(a.text[F_SENDER_PORT]));
-            updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
+            updated.set("Sender", "quality", std::to_string(ether_stream::jpegQuality(_wtoi(a.text[F_QUALITY].c_str()))));
         }
         updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
         updated.set("Sender", "fps", wideToUtf8(a.text[F_FPS]));
@@ -1653,7 +1879,7 @@ static bool saveNdiReceiverSettings(App& a, AppError& err) {
         updated.set("Receiver", "udp_forward_ip", wideToUtf8(a.text[F_FWD_IP]));
         updated.set("Receiver", "udp_forward_port", wideToUtf8(a.text[F_FWD_PORT]));
         updated.set("Sender", "crop", wideToUtf8(a.text[F_CROP]));
-        updated.set("Sender", "quality", wideToUtf8(a.text[F_QUALITY]));
+        updated.set("Sender", "quality", std::to_string(ether_stream::jpegQuality(_wtoi(a.text[F_QUALITY].c_str()))));
     } else {
         updated.set("Receiver", "protocol", a.ini.get("Receiver", "previous_protocol", "udp"));
         updated.set("Receiver", "udp_forward_ip", a.ini.get("Receiver", "previous_forward_ip", a.cfg.forwardIp));
@@ -1725,6 +1951,7 @@ static void startEngine(App& a) {
     // 单 exe 自派生：引擎就是本进程的可执行文件，由 EngineProcess::start 自行校验并派生，
     // 旧版 sender.exe/receiver.exe 存在性检查已移除。
     if (!a.engine.start(role, guiConfigPath(), err)) { showError(a, err); return; }
+    a.jobs->manual=true;
     a.engineStarted = true;
     a.engineExitHandled = false;
     a.exitCodeKnown = false;
@@ -1733,6 +1960,7 @@ static void startEngine(App& a) {
 
 static void stopEngine(App& a) {
     AppError err;
+    a.jobs->manual=false;
     a.engineStarted = false;
     a.engineExitHandled = true;
     if (!a.engine.stop(err)) showError(a, err);
@@ -1791,6 +2019,31 @@ static bool saveScreenshotSettings(App& a, AppError& err) {
 }
 
 static void handleCommand(App& a, int id) {
+    if(id==CMD_HELP_AUTO){openGuide(a,0);return;}
+    if(id==CMD_HELP_NEXT || id==CMD_HELP_PREV){
+        openGuide(a,a.guidePage+(id==CMD_HELP_NEXT?1:-1));return;
+    }
+    if(id==CMD_CLOSE_INFO && a.guidePage>=0){
+        a.infoModal=false;a.guidePage=-1;a.infoBody.clear();a.infoTitle.clear();return;
+    }
+    if(id==CMD_AGENT_COPY){
+        int port=a.automation.serverPort();
+        if(!a.automation.serverRunning() && !parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]),1,65535,port)){
+            setNotice(a,L"请先填写有效的桌面 MCP 端口");return;
+        }
+        auto prompt=embeddedMarkdown(302);
+        auto pos=prompt.find(L"{{URL}}");
+        if(pos==std::wstring::npos){setNotice(a,L"提示词资源不可用");return;}
+        prompt.replace(pos,7,L"http://127.0.0.1:"+std::to_wstring(port)+L"/mcp");
+        AppError err;
+        if(copyToClipboard(prompt,&err))setNotice(a,L"已复制本机 MCP 配置提示词，不含令牌");
+        else showError(a,err);
+        return;
+    }
+    if(id==CMD_MATRIX_STOP && a.jobs){a.jobs->cancelFromGui();return;}
+    if(a.jobs && a.jobs->active() && id!=CMD_AUTO_SERVER_STOP){
+        setNotice(a,L"任务进行中，请先在自动化页取消测试或停止发射");return;
+    }
     switch (id) {
     case CMD_NDI_DOWNLOAD:
     case CMD_NDI_BACKUP:
@@ -1874,6 +2127,163 @@ static void handleCommand(App& a, int id) {
     }
     case CMD_TAB_DIAG: a.tab = 1; refreshSelectedDiagnostics(a); break;
     case CMD_TAB_SET: a.tab = 2; break;
+    case CMD_TAB_AUTO: a.tab = 4; break;
+    case CMD_GPU_BOOST:
+    case CMD_GPU_FLUSH: {
+        if(a.engine.running())break;
+        auto updated=a.ini;
+        const char* option=id==CMD_GPU_BOOST?"gpu_boost":"gpu_flush";
+        updated.set("Sender",option,a.ini.get("Sender",option,"0")=="1"?"0":"1");
+        AppError err;
+        if(updated.save(err))a.ini=std::move(updated);
+        else showError(a,err);
+        break;
+    }
+    case CMD_MATRIX: {
+        if(a.engine.running() || !a.jobs)break;
+        if(a.text[F_AUTO_IMAGE].empty())browseTargetImage(a);
+        if(a.text[F_AUTO_IMAGE].empty())break;
+        AppError err;
+        if(!saveAutomationSettings(a,err)){showError(a,err);break;}
+        try{
+            auto job=a.jobs->matrixFromGui();
+            if(job.contains("error"))setNotice(a,utf8ToWide(job.at("error").asString()));
+            else setNotice(a,L"正在逐个测试手机模型，可取消批测。");
+        }catch(const std::exception& e){setNotice(a,utf8ToWide(e.what()));}
+        break;
+    }
+    case CMD_AUTO_SAVE: {
+        AppError err;
+        if (!saveAutomationSettings(a, err)) showError(a, err);
+        else setNotice(a, L"自动化设置已保存");
+        break;
+    }
+    case CMD_AUTO_CONNECT: {
+        AppError err;
+        if (!saveAutomationSettings(a, err)) { showError(a, err); break; }
+        int port = 8765;
+        parseInt(wideToUtf8(a.text[F_AUTO_PORT]), 1, 65535, port);
+        std::string error;
+        if (!a.automation.connectPhone(wideToUtf8(a.text[F_AUTO_HOST]), port,
+                                       wideToUtf8(a.text[F_AUTO_TOKEN]), &error)) {
+            AppError e;
+            e.what = L"手机 MCP 连接失败";
+            e.why = utf8ToWide(error);
+            e.next = L"确认手机与电脑同一网段，手机 MCP 已启动并允许本机访问。";
+            showError(a, e);
+        } else {
+            setNotice(a, L"手机已连接");
+        }
+        break;
+    }
+    case CMD_AUTO_DISCONNECT: a.automation.disconnectPhone(); break;
+    case CMD_AUTO_SERVER_START: {
+        AppError err;
+        if (!saveAutomationSettings(a, err)) { showError(a, err); break; }
+        int port = 8791;
+        parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]), 1, 65535, port);
+        std::string error;
+        if (!a.automation.startServer(port, wideToUtf8(a.text[F_AUTO_SRV_TOKEN]), &error)) {
+            AppError e;
+            e.what = L"桌面 MCP 服务启动失败";
+            e.why = utf8ToWide(error);
+            e.next = L"换一个端口，或检查防火墙是否拦截。";
+            showError(a, e);
+        } else {
+            setNotice(a, L"MCP 服务已启动");
+        }
+        break;
+    }
+    case CMD_AUTO_SERVER_STOP: a.automation.stopServer(); break;
+    case CMD_AUTO_BROWSE: browseTargetImage(a); break;
+    case CMD_AUTO_TARGET_OPEN: {
+        AppError err;
+        if (!saveAutomationSettings(a, err)) { showError(a, err); break; }
+        std::string error;
+        if (!a.automation.openTarget(a.text[F_AUTO_IMAGE], &error)) {
+            AppError e;
+            e.what = L"目标图片打开失败";
+            e.why = utf8ToWide(error);
+            e.next = L"选择一张 png/jpg/bmp 图片后重试。";
+            showError(a, e);
+        }
+        break;
+    }
+    case CMD_AUTO_TARGET_CLOSE: a.automation.closeTarget(); break;
+    case CMD_AUTO_MOTION_STATIC: a.automation.setMotion("static", 0, 1); break;
+    case CMD_AUTO_MOTION_JUMP: a.automation.setMotion("jump", 120, 0.8); break;
+    case CMD_AUTO_MOTION_DRIFT: a.automation.setMotion("drift", 120, 0.8); break;
+    case CMD_AUTO_MOTION_RUN: a.automation.setMotion("run", 120, 0.8); break;
+    case CMD_AUTO_MOTION_FLY: a.automation.setMotion("fly", 140, 0.7); break;
+    case CMD_AUTO_CALIBRATE: {
+        std::string error;
+        if (!a.automation.startCalibration(&error)) {
+            AppError e;
+            e.what = L"不能开始校准";
+            e.why = utf8ToWide(error);
+            e.next = L"先连接手机并确认鼠标盒子已连接。";
+            showError(a, e);
+        }
+        break;
+    }
+    case CMD_AUTO_TUNE_START: {
+        std::string error;
+        if (!a.automation.startTuning("drift", 2500, &error)) {
+            AppError e;
+            e.what = L"不能开始调参";
+            e.why = utf8ToWide(error);
+            e.next = L"先连接手机并打开目标图片。";
+            showError(a, e);
+        }
+        break;
+    }
+    case CMD_AUTO_TUNE_STOP: a.automation.requestTuneStop();setNotice(a,L"正在停止，请等待手机退出试调"); break;
+    case CMD_KM: {
+        std::string error;
+        a.automation.mouseConnect("kmbox","",0,"",&error);
+        if(!error.empty()) a.automation.log(utf8ToWide(error));
+        break;
+    }
+    case CMD_ASSESS: case CMD_BENCH: case CMD_RELEASE_CHECK: case CMD_RATE: case CMD_MODES: case CMD_KM_TUNE: {
+        if(a.engine.running() || a.automation.calibrating() || a.automation.tuning() ||
+           a.automation.targetVisible() || !a.jobs){
+            setNotice(a,L"请先停止发射、关闭目标窗口和其他测试");break;
+        }
+        AppError err;
+        if(a.text[F_AUTO_IMAGE].empty()) browseTargetImage(a);
+        if(a.text[F_AUTO_IMAGE].empty()) break;
+        if(!saveAutomationSettings(a,err)){showError(a,err);break;}
+        try{
+            auto job=a.jobs->testFromGui(id==CMD_ASSESS?"assess":id==CMD_MODES?"modes":id==CMD_KM_TUNE?"tune":id==CMD_RATE?"throughput":id==CMD_BENCH?"loop":"release");
+            if(job.contains("error"))setNotice(a,utf8ToWide(job.at("error").asString()));
+            else setNotice(a,L"已开始测试，按 Esc 或点取消测试可中止");
+        }catch(const std::exception& e){setNotice(a,utf8ToWide(e.what()));}
+        break;
+    }
+    case CMD_AUTO_MOUSE_SCAN: {
+        std::string error;
+        a.automation.mouseStatus(&error);
+        if (!error.empty()) a.automation.log(L"[box] " + utf8ToWide(error));
+        break;
+    }
+    case CMD_AUTO_MOUSE_CONNECT: {
+        std::string error;
+        a.automation.mouseConnect("makcu", "", 0, "", &error);
+        if (!error.empty()) a.automation.log(L"[box] " + utf8ToWide(error));
+        break;
+    }
+    case CMD_AUTO_MOUSE_DISCONNECT: {
+        std::string error;
+        a.automation.mouseDisconnect(&error);
+        if (!error.empty()) a.automation.log(L"[box] " + utf8ToWide(error));
+        break;
+    }
+    case CMD_AUTO_MOUSE_TEST: {
+        std::string error;
+        a.automation.mouseTestMove(&error);
+        if (!error.empty()) a.automation.log(L"[box] " + utf8ToWide(error));
+        break;
+    }
     case CMD_CLOSE_ERROR: a.errorModal = false; a.lastError.clear(); break;
     case CMD_CLOSE_INFO:
         a.infoModal = false; a.infoTitle.clear(); a.infoBody.clear();
@@ -2109,7 +2519,7 @@ static void handleCommand(App& a, int id) {
     }
     case CMD_ABOUT:
         showInfo(a, L"关于 LanStream",
-                 L"LanStream 桌面端 v1.0\n"
+                 L"LanStream 桌面端 v" LANSTREAM_VERSION L"\n"
                  L"纯 C++17 / Win32 / Direct2D + DirectWrite。\n"
                  L"单 exe：运行页以 --engine 派生自身为隐藏引擎进程。\n"
                  L"引擎有 Job 守护，退出/崩溃自动清理。\n\n"
@@ -2172,6 +2582,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         a.rt->CreateSolidColorBrush(C_TEXT, a.brush.ReleaseAndGetAddressOf());
 
         AppError err;
+        a.jobs=std::make_unique<automation::DesktopJobs>(a.automation);
+        a.jobs->install(guiConfigPath());
         bool loaded = a.ini.load(guiConfigPath(), err);
         if (loaded) a.cfg.readFrom(a.ini);
         if (!loaded && (hasConfigOverride() || a.ini.exists())) {
@@ -2182,6 +2594,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             a.text[W_PROTOCOL] = L"udp";
         } else {
             syncTextFromConfig(a);
+        }
+        {
+            int mcpPort = 8791;
+            parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]), 1, 65535, mcpPort);
+            std::string mcpError;
+            if (!a.automation.startServer(mcpPort, wideToUtf8(a.text[F_AUTO_SRV_TOKEN]), &mcpError))
+                guiLog(L"自动化 MCP 服务未启动：" + utf8ToWide(mcpError));
         }
         refreshDiagnostics(a.diags, a.cfg, a.ini);
         ::SetTimer(hwnd, 1, 33, nullptr);
@@ -2288,6 +2707,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         } else if (a.engineStarted && !a.engineExitHandled) {
             DWORD code = 0;
             if (a.engine.hasExited(&code)) {
+                a.jobs->manual=false;
                 a.engineStarted = false;
                 a.engineExitHandled = true;
                 a.lastExitCode = code;
@@ -2402,9 +2822,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const size_t length = cd->cbData / sizeof(wchar_t);
             if (chars[length - 1] == L'\0' && chars[0] != L'\0') {
                 const std::wstring path(chars, length - 1);
-                if (a.engine.running()) {
+                if (a.engine.running() || a.automation.serverRunning()) {
                     showError(a, {L"运行中无法切换配置", L"当前引擎正在使用已加载的配置。",
-                        L"点击“停止”后，再打开指定配置。", path, L"CONFIG_IN_USE"});
+                        L"停止引擎和 MCP 后，再打开指定配置。", path, L"CONFIG_IN_USE"});
                 } else {
                     AppError err;
                     IniStore other;
@@ -2429,6 +2849,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 1;
     }
     case WM_DESTROY:
+        a.automation.stopServer();
         ::KillTimer(hwnd, 1);
         if (a.hzboxProcess) CloseHandle(a.hzboxProcess);
         if (a.edit) ::DestroyWindow(a.edit);
@@ -2473,6 +2894,12 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
     }
     // 引擎分派早于任何 GUI 初始化，参数错误写入引擎日志。
     if (hasEngine) {
+        if(!config.empty() && (role==L"assess" || role==L"capacity" || role==L"calibrate" || role==L"modes" || role==L"tune" || role==L"loop" || role==L"release" || role==L"throughput")){
+            IniStore ini;AppError err;
+            if(!ini.load(config,err)) return 2;
+            try{return automation::benchmark(ini,wideToUtf8(role),[](const std::wstring& msg){guiLog(msg);});}
+            catch(...){return 2;}
+        }
         if (!config.empty() && role == L"screenshot") {
             SetConsoleOutputCP(CP_UTF8);
             std::setvbuf(stdout, nullptr, _IONBF, 0);

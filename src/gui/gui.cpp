@@ -2,6 +2,7 @@
 #include "gui.h"
 #include "../common/ndi_runtime.h"
 #include "../common/protocol.h"
+#include "../common/jpeg_quality.h"
 
 #include <wrl/client.h>
 #include <wincodec.h>
@@ -424,7 +425,7 @@ void ConfigData::readFrom(const IniStore& ini) {
     listenPort = std::atoi(ini.get("Receiver", "listen_port", "4456").c_str());
     crop = std::atoi(ini.get("Sender", "crop", "640").c_str());
     fps = std::atoi(ini.get("Sender", "fps", "240").c_str());
-    quality = std::atoi(ini.get("Sender", "quality", "100").c_str());
+    quality = ether_stream::jpegQuality(std::atoi(ini.get("Sender", "quality", "100").c_str()));
     maxPayload = std::atoi(ini.get("Sender", "max_payload", std::to_string(ether_stream::kDefaultMaxPayload)).c_str());
     udpRaw = std::atoi(ini.get("Sender", "udp_raw", "0").c_str());
     udpDxjp = ini.get("Sender", "udp_dxjp") == "1";

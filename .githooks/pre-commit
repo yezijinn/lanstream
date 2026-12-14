@@ -7,9 +7,12 @@ git diff --cached --check -- . ':(exclude)third_party'
 
 # 2. Product name must be LanStream everywhere in the shipped tree.
 old_name="Ether""Stream"
-if git grep --cached -n -I "$old_name" -- . ':(exclude).githooks' >/dev/null 2>&1; then
+# Keep the shared mutex name compatible with previously shipped instances.
+matches=$(git grep --cached -n -I "$old_name" -- . ':(exclude).githooks' |
+  grep -v "^src/automation/bench.h:[0-9]*: *HANDLE handle=CreateMutexW(nullptr,TRUE,L\"Local.*${old_name}KmTrial\");$" || true)
+if [ -n "$matches" ]; then
   echo "ERROR: old product name remains in staged files:" >&2
-  git grep --cached -n -I "$old_name" -- . ':(exclude).githooks' >&2
+  printf '%s\n' "$matches" >&2
   exit 1
 fi
 

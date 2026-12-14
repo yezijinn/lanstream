@@ -1,4 +1,5 @@
-﻿// ether_stream/sender/sender.cpp
+#include "../common/jpeg_quality.h"
+// ether_stream/sender/sender.cpp
 // 用途：DXGI Desktop Duplication 抓屏 → 中心裁剪 → JPEG → 原始以太网帧推流。
 // 入口：runSender（单 exe 由 wWinMain 按 --engine sender 分派）；旧控制台 argv[1] 仍兼容。
 // 依赖：d3d11/dxgi、libjpeg-turbo(turbojpeg)、wpcap.dll(Npcap 动态加载)、ws2_32/iphlpapi。
@@ -60,13 +61,15 @@
 using Microsoft::WRL::ComPtr;
 
 #include "ndi_sender.h"
+#include "gpu_boost.h"
 #include "../common/screenshot.h"
 
 namespace {
 
 constexpr int kMaxFragCount = 4096;         // 单帧最大分片数；与接收端上限一致
 constexpr size_t kMaxFrameBytes = 8u * 1024u * 1024u; // 单帧上限 8MB；与接收端一致
-constexpr int kMinQuality = 30;             // JPEG 画质下限（1-100）；保证可读性
+
+
 constexpr double kStatsIntervalMs = 2000.0; // 统计打印间隔，单位毫秒
 constexpr int kCropMin = 16;                // 裁剪最小边长，单位像素；过小无意义
 constexpr int kCropMax = 4096;              // 裁剪最大边长，单位像素；受 staging 纹理限制
@@ -90,6 +93,7 @@ inline uint64_t steadyUs() {
 // 延迟测试专用：设置 ETHER_LATENCY_LOG 后，每帧记录采集 QPC 时间。
 // 不影响正常启动；同一台机器上可与接收端 publish QPC 直接相减。
 static FILE* g_latencyLog = nullptr;
+static FILE* g_dxjpTiming = nullptr; // Optional, one writer, microseconds on the same steady clock.
 
 // DXGI_ERROR_SESSION_DISCONNECTED（RDP 会话断开）；旧 SDK 头文件可能未定义。
 constexpr HRESULT kDxgiSessionDisconnected = static_cast<HRESULT>(0x887A0028u);
@@ -165,7 +169,10 @@ struct Config {
     size_t udpRawLimit = 0;  // 非零时只发送符合上限的裸 JPEG
     bool udpRawChunked = false;
     bool udpDxjp = false;
+    unsigned dxjpPayload=1200;
+    bool gpuFlush=false, gpuBoost=false, captureTrace=false, fastWake=false, verifyInput=false;
     bool ndi = false;
+    std::string ndiName = "LanStream";
     bool isUdp() const { return protocol == ether_stream::kProtocolUdp; }
 };
 
@@ -309,7 +316,15 @@ Config loadConfig() {
     c.udpRaw = (udpRaw == 1);
     c.udpRawChunked = getInt({L"udp_raw_chunked"}, 0) == 1;
     c.udpDxjp = getInt({L"udp_dxjp"}, 0) == 1;
+    c.fastWake = getInt({L"fast_wake"}, GetEnvironmentVariableW(L"ETHER_FAST_WAKE",nullptr,0)?1:0)==1;
+    c.captureTrace = getInt({L"capture_trace"},0)==1;
+    c.verifyInput = c.captureTrace && getInt({L"verify_input"},0)==1;
+    c.gpuBoost = getInt({L"gpu_boost"},0)==1;
+    c.gpuFlush = getInt({L"gpu_flush"},GetEnvironmentVariableW(L"ETHER_GPU_FLUSH",nullptr,0) ? 1 : 0)!=0;
+    c.dxjpPayload = getInt({L"dxjp_payload"},1200)==1400?1400u:1200u;
     c.ndi = getInt({L"ndi"}, 0) == 1;
+    const int trialId = getInt({L"ndi_trial_id"}, 0);
+    if (c.ndi && trialId > 0) c.ndiName += "-test-" + std::to_string(trialId);
 
     c.crop = getInt({L"crop", L"Crop"}, 640);
     c.fps = getInt({L"fps", L"Fps"}, 240);
@@ -330,7 +345,7 @@ Config loadConfig() {
 
     c.crop = checkInt(L"crop", c.crop, kCropMin, kCropMax, 640);
     c.fps = checkInt(L"fps", c.fps, 0, kFpsMax, 240);
-    c.quality = checkInt(L"quality", c.quality, 1, 100, 100);
+    c.quality = ::ether_stream::jpegQuality(c.quality);
     const int rawLimit = getInt({L"udp_raw_max_bytes"}, 0);
     if (rawLimit != 0) {
         c.udpRawLimit = static_cast<size_t>(checkInt(L"udp_raw_max_bytes", rawLimit, 1024,
@@ -662,7 +677,11 @@ struct App {
         int h = 0;
         int pitch = 0;
         uint32_t seq = 0;
+        uint64_t presentQpc = 0;
+        uint32_t accumulated = 0;
         uint64_t captureUs = 0;  // 采集到达 QPC，用于端到端延迟测试
+        uint64_t copyUs = 0, mappedUs = 0;
+        uint64_t copiedUs=0, flushedUs=0, mapStartUs=0, unmappedUs=0, readCycles=0;
         uint64_t enqueueUs = 0;  // 入队时刻，用于 queue 阶段耗时
     };
     std::mutex queueMtx;
@@ -767,14 +786,21 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
     const bool boundedRaw = rawUdp && !chunkedRaw && app.cfg.udpRawLimit != 0;
     const size_t maxJpeg = (dxjp || chunkedRaw) ? kMaxFrameBytes : boundedRaw ? app.cfg.udpRawLimit
         : rawUdp ? std::max(fragMax, kUdpRawMax) : fragMax;
-    const int minQuality = boundedRaw ? 1 : kMinQuality;
+    const int minQuality = ::ether_stream::kMinimumJpegQuality;
     std::vector<uint8_t> packet(34u + app.cfg.maxPayload);
     std::vector<uint8_t> udpPacket(sizeof(ether_stream::FrameHeader) + app.cfg.maxPayload);
     constexpr size_t kDxjpHeader = 48;
-    constexpr size_t kDxjpPayload = 1200;
+    const bool scatter = !GetEnvironmentVariableW(L"ETHER_COPY_PACKETS",nullptr,0);
+    const size_t kDxjpPayload = app.cfg.dxjpPayload;
     constexpr size_t kObsPacket = 1024;
-    std::array<unsigned char, kDxjpHeader + kDxjpPayload> phonePacket{};
+    std::array<unsigned char, kDxjpHeader + 1400> phonePacket{};
     uint32_t dxjpSequence = 1;
+    // Diagnostic only. Hash the captured BGR samples, never the alpha or row padding.
+    const bool sampleInput = g_dxjpTiming && GetEnvironmentVariableW(L"ETHER_FRAME_CHECK", nullptr, 0);
+    uint32_t inputHash=0;
+    std::vector<uint8_t> previousInput;
+    int previousWidth=0,previousHeight=0;
+    unsigned long long revision=0;
     const uint16_t etherType = htons(static_cast<u_short>(ether_stream::kEtherType));
     const bool isUdp = app.cfg.isUdp();
 
@@ -803,11 +829,65 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
 
         auto t0 = std::chrono::steady_clock::now();
         app.screenshots.sample(task.bgra.data(), task.w, task.h, task.pitch);
+        if(app.cfg.verifyInput && (app.cfg.ndi || dxjp)) {
+            // Compare displayed BGR pixels only. Row padding and alpha are not input.
+            const size_t bytes=static_cast<size_t>(task.w)*4;
+            bool changed=previousWidth!=task.w || previousHeight!=task.h;
+            for(int y=0;!changed && y<task.h;++y){
+                const auto* cur=task.bgra.data()+static_cast<size_t>(y)*task.pitch;
+                const auto* prev=previousInput.data()+static_cast<size_t>(y)*bytes;
+                if(!std::memcmp(cur,prev,bytes))continue;
+                for(size_t x=0;x<bytes;x+=4){
+                    if(cur[x]!=prev[x] || cur[x+1]!=prev[x+1] || cur[x+2]!=prev[x+2]){
+                        changed=true;break;
+                    }
+                }
+            }
+            if(changed){
+                previousWidth=task.w;previousHeight=task.h;
+                previousInput.resize(bytes*task.h);
+                for(int y=0;y<task.h;++y)
+                    std::memcpy(previousInput.data()+static_cast<size_t>(y)*bytes,
+                                task.bgra.data()+static_cast<size_t>(y)*task.pitch,bytes);
+                std::fprintf(g_dxjpTiming,"input,%u,%llu\n",dxjpSequence,++revision);
+            }
+        }
         if (app.cfg.ndi) {
+            if (sampleInput && !app.cfg.verifyInput) {
+                uint32_t hash=2166136261u;
+                for(int row=0;row<task.h;row+=2){
+                    const auto* src=task.bgra.data()+static_cast<size_t>(row)*task.pitch;
+                    for(int x=0;x<task.w;x+=2){
+                        uint32_t bgra=0;
+                        std::memcpy(&bgra,src+4*x,4);
+                        hash=(hash^(bgra&0xffffffu))*16777619u;
+                    }
+                }
+                if(dxjpSequence==1 || hash!=inputHash){
+                    std::fprintf(g_dxjpTiming,"input,%u,%u\n",dxjpSequence,hash);
+                    inputHash=hash;
+                }
+            }
             const uint64_t sendStart = steadyUs();
             app.ndi.send(task.bgra.data(), task.w, task.h, task.pitch,
-                         app.cfg.fps > 0 ? app.cfg.fps : 60);
-            addStat(app.sendStat, steadyUs() - sendStart);
+                         app.cfg.fps > 0 ? app.cfg.fps : 60,
+                         g_dxjpTiming ? (0x4c534e4400000000LL | dxjpSequence) : (std::numeric_limits<int64_t>::max)());
+            const auto sentUs = steadyUs();
+            addStat(app.sendStat, sentUs - sendStart);
+            if (g_dxjpTiming) {
+                std::fprintf(g_dxjpTiming, "%u,%llu,%llu,%llu,1,%llu,%u,%llu,%llu,%llu,%llu", dxjpSequence,
+                    static_cast<unsigned long long>(task.captureUs),
+                    static_cast<unsigned long long>(sendStart), static_cast<unsigned long long>(sentUs),
+                    static_cast<unsigned long long>(task.presentQpc), task.accumulated,
+                    static_cast<unsigned long long>(task.enqueueUs), static_cast<unsigned long long>(task.copyUs),
+                    static_cast<unsigned long long>(task.mappedUs), static_cast<unsigned long long>(nowUs));
+                if(app.cfg.captureTrace)
+                    std::fprintf(g_dxjpTiming,",%llu,%llu,%llu,%llu,%llu",task.copiedUs,task.flushedUs,
+                                 task.mapStartUs,task.unmappedUs,task.readCycles);
+                std::fputc('\n',g_dxjpTiming);
+                if ((dxjpSequence & 15u)==0) std::fflush(g_dxjpTiming);
+                ++dxjpSequence;
+            }
             app.sentFrames.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -863,6 +943,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                 value = ::htonl(value);
                 std::memcpy(phonePacket.data() + at, &value, sizeof(value));
             };
+            const auto wireSequence = dxjpSequence;
             if (dxjp) {
                 std::memcpy(phonePacket.data(), "DXJP", 4);
                 phonePacket[5] = 1;
@@ -882,8 +963,10 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                     put32(12, static_cast<uint32_t>(offset / chunkSize));
                     put32(24, static_cast<uint32_t>(offset));
                     put32(28, static_cast<uint32_t>(bytes));
-                    std::memcpy(phonePacket.data() + kDxjpHeader, data, bytes);
-                    data = phonePacket.data();
+                    if (!scatter) {
+                        std::memcpy(phonePacket.data() + kDxjpHeader, data, bytes);
+                        data = phonePacket.data();
+                    }
                     packetSize += kDxjpHeader;
                 } else if (chunkedRaw && bytes < chunkSize) {
                     // 固定报文长度让下一帧从接收端的读取边界开始。
@@ -893,14 +976,30 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                     packetSize = chunkSize;
                 }
                 if (!app.udp.sendTo(app.cfg.targetIp, app.cfg.port, data,
-                                    packetSize, app.sendFailRate)) break;
+                                    packetSize, app.sendFailRate,
+                                    dxjp && scatter ? phonePacket.data() : nullptr, kDxjpHeader)) break;
                 offset += bytes;
                 sentBytes += packetSize;
             }
             const bool ok = offset == jpegSize;
             app.wireBytes.fetch_add(static_cast<uint64_t>(sentBytes), std::memory_order_relaxed);
             if (!ok) app.dropped.fetch_add(1);
-            addStat(app.sendStat, steadyUs() - sendT0);
+            const uint64_t sentUs = steadyUs();
+            addStat(app.sendStat, sentUs - sendT0);
+            if (dxjp && g_dxjpTiming) {
+                std::fprintf(g_dxjpTiming, "%u,%llu,%llu,%llu,%d,%llu,%u,%llu,%llu,%llu,%llu", wireSequence,
+                    static_cast<unsigned long long>(task.captureUs),
+                    static_cast<unsigned long long>(sendT0), static_cast<unsigned long long>(sentUs), int(ok),
+                    static_cast<unsigned long long>(task.presentQpc), task.accumulated,
+                    static_cast<unsigned long long>(task.enqueueUs), static_cast<unsigned long long>(task.copyUs),
+                    static_cast<unsigned long long>(task.mappedUs), static_cast<unsigned long long>(nowUs));
+                if(app.cfg.captureTrace)
+                    std::fprintf(g_dxjpTiming,",%llu,%llu,%llu,%llu,%llu",task.copiedUs,task.flushedUs,
+                                 task.mapStartUs,task.unmappedUs,task.readCycles);
+                std::fputc('\n',g_dxjpTiming);
+                // A diagnostic child may be stopped immediately by its GUI parent.
+                if ((wireSequence & 15u) == 0) std::fflush(g_dxjpTiming);
+            }
             app.sentFrames.fetch_add(ok ? 1 : 0);
             continue;
         }
@@ -1074,6 +1173,21 @@ void captureMain(App& app) {
             throw FatalError("D3D11 设备创建失败");
         }
 
+        // Per-device scheduling experiment. Never change system-wide GPU settings.
+        CaptureBoost boost;
+        if (app.cfg.gpuBoost) {
+            int status=boost.start(device.Get());
+            es::err::log("[GPU] Boost request status=%d (0=accepted)",status);
+        }
+        const bool flushCopy = app.cfg.gpuFlush;
+        const bool fastGpu = GetEnvironmentVariableW(L"ETHER_GPU_PRIORITY", nullptr, 0) != 0;
+        if (fastGpu) {
+            Microsoft::WRL::ComPtr<IDXGIDevice> gpuDevice;
+            if (SUCCEEDED(device.As(&gpuDevice))) {
+                const auto hrPriority = gpuDevice->SetGPUThreadPriority(3);
+                es::err::log("[GPU] priority=3 hr=0x%08X", static_cast<unsigned>(hrPriority));
+            }
+        }
         // ---------- 3. 中心裁剪/黑边填充用的 staging 纹理（固定 crop×crop） ----------
         // 始终按 crop×crop 输出；源不足时居中放置，四周补黑边。
         UINT cropW = static_cast<UINT>(std::max(app.cfg.crop, 1));
@@ -1283,7 +1397,9 @@ void captureMain(App& app) {
                         + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                             std::chrono::duration<double>(nextOffset));
                     double lag = std::chrono::duration<double>(now - nextSend).count();
-                    if (lag > interval * 2.0) {
+                    // Allow a short DXGI stall to recover on subsequent *fresh* frames.
+                    // Never queue duplicates or build up credit across an idle desktop.
+                    if (lag > std::min(0.040, interval * 6.0)) {
                         throttleBase = now;
                         nextOffset = interval;
                         nextSend = now
@@ -1335,10 +1451,25 @@ void captureMain(App& app) {
             D3D11_BOX box{};
             box.left = sx; box.top = sy; box.front = 0;
             box.right = sx + cw; box.bottom = sy + ch; box.back = 1;
+            const bool detailed = app.cfg.captureTrace;
+            ULONG64 cycleStart=0;
+            const bool cycles = detailed && QueryThreadCycleTime(GetCurrentThread(), &cycleStart);
+            const auto copyUs = g_dxjpTiming ? steadyUs() : 0;
             ctx->CopySubresourceRegion(staging.Get(), 0, dx, dy, 0, src.Get(), 0, &box);
 
+            const auto copiedUs = detailed ? steadyUs() : 0;
+            if (flushCopy) ctx->Flush();
+            const auto flushedUs = detailed && flushCopy ? steadyUs() : copiedUs;
+            // Never wait on the recycling lock while the staging resource is mapped.
+            App::Task task;
+            {
+                std::lock_guard<std::mutex> lk(app.recycleMtx);
+                if (!app.recycleBgra.empty()) task.bgra.swap(app.recycleBgra);
+            }
             D3D11_MAPPED_SUBRESOURCE mapped{};
+            const auto mapStartUs = detailed ? steadyUs() : 0;
             HRESULT hrMap = ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            const auto mappedUs = g_dxjpTiming ? steadyUs() : 0;
             if (FAILED(hrMap)) {
                 app.dropped.fetch_add(1);
                 const HRESULT deviceError = device->GetDeviceRemovedReason();
@@ -1353,12 +1484,16 @@ void captureMain(App& app) {
                     static_cast<unsigned>(hrMap), es::err::hrSymbol(hrMap));
                 continue;
             }
-            App::Task task;
             task.captureUs = acquireUs;
-            {
-                std::lock_guard<std::mutex> lk(app.recycleMtx);
-                if (!app.recycleBgra.empty()) task.bgra.swap(app.recycleBgra);
+            if (detailed) {
+                task.copiedUs=copiedUs; task.flushedUs=flushedUs; task.mapStartUs=mapStartUs;
+                ULONG64 endCycles=0;
+                if(cycles && QueryThreadCycleTime(GetCurrentThread(), &endCycles) && endCycles>=cycleStart)
+                    task.readCycles=endCycles-cycleStart;
             }
+            task.copyUs = copyUs; task.mappedUs = mappedUs;
+            task.presentQpc = fi.LastPresentTime.QuadPart;
+            task.accumulated = fi.AccumulatedFrames;
             task.w = static_cast<int>(stagingW);
             task.h = static_cast<int>(stagingH);
             task.pitch = static_cast<int>(mapped.RowPitch);
@@ -1386,7 +1521,9 @@ void captureMain(App& app) {
                 }
             }
             ctx->Unmap(staging.Get(), 0);
-            addStat(app.readbackStat, steadyUs() - acquireUs);
+            const auto unmappedUs=steadyUs();
+            task.unmappedUs=unmappedUs;
+            addStat(app.readbackStat, unmappedUs - acquireUs);
             task.seq = app.frameSeq.fetch_add(1);
 
             // 黑帧/前台诊断：仅每 ≥500ms 采样一次 16x16 网格，不做全帧扫描。
@@ -1449,12 +1586,12 @@ void captureMain(App& app) {
                     app.dropped.fetch_add(1);
                 }
             }
+            app.queueCv.notify_one();
             if (pushed && g_latencyLog) {
                 std::fprintf(g_latencyLog, "S,%u,%llu\n", seq,
                              static_cast<unsigned long long>(acquireUs));
                 std::fflush(g_latencyLog);
             }
-            app.queueCv.notify_one();
         }
     } catch (const std::exception& e) {
         {
@@ -1488,6 +1625,7 @@ int runSender(int argc, char* argv[]) {
             }
         }
         std::free(latPath);
+
     }
 
     WSADATA wsa{};
@@ -1500,13 +1638,25 @@ int runSender(int argc, char* argv[]) {
 
     try {
         app.cfg = loadConfig();
+        if (app.cfg.captureTrace) {
+            const auto path = g_configPathW + L".capture.csv";
+            g_dxjpTiming = _wfsopen(path.c_str(), L"w", _SH_DENYNO);
+            if (!g_dxjpTiming) throw std::runtime_error("cannot open capture trace");
+        } else {
+            char* timing = nullptr;
+            size_t len = 0;
+            _dupenv_s(&timing, &len, "ETHER_DXJP_TIMING");
+            if (timing && *timing) g_dxjpTiming = _fsopen(timing, "w", _SH_DENYNO);
+            std::free(timing);
+        }
+        if (g_dxjpTiming) std::setvbuf(g_dxjpTiming, nullptr, _IOFBF, 65536);
         app.screenshots.start(screenshot::settings(g_configPathW, "sender"), L"发送");
         const bool isUdp = app.cfg.isUdp();
         std::printf("[信息] 协议=%s\n", app.cfg.ndi ? "NDI High Bandwidth" :
                     isUdp ? "UDP(WiFi/路由器可用)" : "ETHER(需Npcap/网线直连)");
         if (app.cfg.ndi) {
             if (app.cfg.fps <= 0) throw FatalError("NDI 需要明确的帧率，请设置为 1–1000。");
-            if (const char* error = app.ndi.open("LanStream")) throw FatalError(error);
+            if (const char* error = app.ndi.open(app.cfg.ndiName.c_str())) throw FatalError(error);
             logLine("[信息] NDI 源=LanStream 裁剪=%d 帧率=%d", app.cfg.crop, app.cfg.fps);
         } else if (isUdp) {
             // UDP 路径：不加载 Npcap、不需要管理员。只解析目标 IP 与可选绑定网卡 IPv4。
@@ -1536,11 +1686,11 @@ int runSender(int argc, char* argv[]) {
             }
             logLine("[信息] UDP 目标=%s:%u 封装=%s 分片=%u 字节/片",
                     app.cfg.targetIp.c_str(), static_cast<unsigned>(app.cfg.port),
-                    app.cfg.udpDxjp ? "DXJP（1200B 数据 + 48B 头）" :
+                    app.cfg.udpDxjp ? "DXJP（另加 48B 头）" :
                     app.cfg.udpRaw && app.cfg.udpRawChunked ? "OBS UDP（固定 1024B，末包补零）" :
                     app.cfg.udpRawLimit && app.cfg.udpRaw ? "限长裸JPEG" :
                     app.cfg.udpRaw ? "裸JPEG(>60000B回退分片)" : "LSTR分片",
-                    app.cfg.udpDxjp ? 1200u : app.cfg.udpRaw && app.cfg.udpRawChunked ? 1024u : app.cfg.maxPayload);
+                    app.cfg.udpDxjp ? app.cfg.dxjpPayload : app.cfg.udpRaw && app.cfg.udpRawChunked ? 1024u : app.cfg.maxPayload);
             if (!app.cfg.udpDxjp && app.cfg.udpRaw && !app.cfg.udpRawChunked && app.cfg.udpRawLimit != 0) {
                 logLine("[信息] 裸 JPEG 单包上限=%zu 字节，画质按帧大小自动调整，不回退 LSTR。",
                         app.cfg.udpRawLimit);
@@ -1646,6 +1796,10 @@ int runSender(int argc, char* argv[]) {
     }
     app.encodeRunning = true;
     app.encodeThread = std::thread([]() {
+        if (g_app->cfg.fastWake) {
+            const BOOL ok=SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            es::err::log("[Wake] encode=%d", ok && GetThreadPriority(GetCurrentThread())==THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         try {
             JpegCompressor jpeg;
             encodeLoop(*g_app, jpeg);
@@ -1655,6 +1809,11 @@ int runSender(int argc, char* argv[]) {
         }
     });
     app.captureThread = std::thread(captureMain, std::ref(app));
+    if (app.cfg.fastWake) {
+        auto thread=app.captureThread.native_handle();
+        const BOOL ok=SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+        es::err::log("[Wake] capture=%d", ok && GetThreadPriority(thread)==THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 
     while (!app.captureReady.load() && !app.captureDone.load() &&
            !app.quit.load() && !app.encodeFailed.load()) {
