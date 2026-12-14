@@ -119,6 +119,8 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                                      ini.get("Automation","phone_token"),&error);
         check(connected,error);
         auto status=t.call("app_status");
+        if(needsMouse && status.at("followAxis").asInt()!=0)
+            throw std::runtime_error("请先在手机「鼠标 → 瞄准设置 → 跟随方向」选择双轴，再运行鼠标联调");
         check(!status.at("stream").at("receiving").asBool() && !status.at("mouse").at("output").asBool(),
               "请先在手机停流并关闭鼠标输出");
         if(ndi)check(!status.at("stream").at("ndiRestartRequired").asBool(),

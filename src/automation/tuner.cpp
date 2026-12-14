@@ -192,6 +192,8 @@ void Tuner::run() {
     std::string error;
     PhoneTrial trial(*phone_);
     auto state=trial.call("app_status");
+    if(state.at("followAxis").asInt()!=0)
+        throw std::runtime_error("请先在手机「鼠标 → 瞄准设置 → 跟随方向」选择双轴，再试调");
     if(!state.at("inference").at("running").asBool() || !state.at("mouse").at("connected").asBool()
         || state.at("mouse").at("output").asBool() || trial.read("trigger").asBool())
         throw std::runtime_error("请先连接盒子，关闭鼠标输出和扳机，确认手机已接收画面并启动推理");
