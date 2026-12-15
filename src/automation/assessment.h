@@ -10,14 +10,14 @@
 #include <functional>
 
 namespace automation {
-// WIC native centre crop -> TurboJPEG 4:2:0 once. Only the sequence changes.
+// WIC native centre crop -> TurboJPEG with selected chroma sampling once. Only the sequence changes.
 // Independent of DWM, DXGI, presentation or display refresh.
 class PressureSource {
     using Clock=std::chrono::steady_clock;
     SOCKET fd=INVALID_SOCKET;
     sockaddr_in dest{};
     std::vector<unsigned char> pixels;
-    int side,payload;
+    int side,payload,sampling;
     std::vector<std::vector<unsigned char>> packets;
     std::atomic<bool> halt{false},failed{false};
     std::thread worker;
@@ -27,7 +27,8 @@ class PressureSource {
 public:
     std::atomic<int> sent{0},skipped{0};
     PressureSource(const IniStore& ini,int size,int port):pixels(benchmarkCrop(utf8ToWide(ini.get("Automation","target_image")),size)),
-        side(size),payload(ini.get("Sender","dxjp_payload")=="1400"?1400:1200){
+        side(size),payload(ini.get("Sender","dxjp_payload")=="1400"?1400:1200),
+        sampling(ini.get("Sender","jpeg_detail","0")=="1"?TJSAMP_440:TJSAMP_420){
         dest.sin_family=AF_INET;dest.sin_port=htons(static_cast<u_short>(port));
         if(InetPtonA(AF_INET,ini.get("Automation","phone_host").c_str(),&dest.sin_addr)!=1)
             throw std::runtime_error("bad phone address");
@@ -49,7 +50,7 @@ public:
         } jpeg;
         unsigned long bytes=0;
         if(!jpeg.handle || tjCompress2(jpeg.handle,pixels.data(),side,side*4,side,TJPF_BGRA,&jpeg.data,&bytes,
-                TJSAMP_420,quality,TJFLAG_FASTDCT)!=0 || !bytes || bytes>8388608)
+                sampling,quality,TJFLAG_FASTDCT)!=0 || !bytes || bytes>8388608)
             throw std::runtime_error("JPEG compression failed");
         encoded=bytes;
         unsigned parts=(bytes+payload-1)/payload;

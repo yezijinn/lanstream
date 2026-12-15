@@ -62,6 +62,7 @@ using Microsoft::WRL::ComPtr;
 
 #include "ndi_sender.h"
 #include "gpu_boost.h"
+#include <climits>
 #include "../common/screenshot.h"
 
 namespace {
@@ -169,6 +170,7 @@ struct Config {
     size_t udpRawLimit = 0;  // 非零时只发送符合上限的裸 JPEG
     bool udpRawChunked = false;
     bool udpDxjp = false;
+    bool jpegDetail = false;
     unsigned dxjpPayload=1200;
     bool gpuFlush=false, gpuBoost=false, captureTrace=false, fastWake=false, verifyInput=false;
     bool ndi = false;
@@ -321,6 +323,7 @@ Config loadConfig() {
     c.verifyInput = c.captureTrace && getInt({L"verify_input"},0)==1;
     c.gpuBoost = getInt({L"gpu_boost"},0)==1;
     c.gpuFlush = getInt({L"gpu_flush"},GetEnvironmentVariableW(L"ETHER_GPU_FLUSH",nullptr,0) ? 1 : 0)!=0;
+    c.jpegDetail = getInt({L"jpeg_detail"},0)==1;
     c.dxjpPayload = getInt({L"dxjp_payload"},1200)==1400?1400u:1200u;
     c.ndi = getInt({L"ndi"}, 0) == 1;
     const int trialId = getInt({L"ndi_trial_id"}, 0);
@@ -623,17 +626,26 @@ public:
     JpegCompressor& operator=(const JpegCompressor&) = delete;
 
     int compress(const unsigned char* src, int w, int pitch, int h,
-                 int quality, unsigned long& outSize) {
+                 int quality, int sampling, unsigned long& outSize) {
+        // The capacity belongs to this allocation. Never infer it from the last
+        // compressed length or free a pointer that TurboJPEG may have replaced.
+        if (w != width_ || h != height_ || sampling != sampling_) {
+            const auto needed = tjBufSize(w, h, sampling);
+            if (!needed || needed > INT_MAX) return -1;
+            if (needed > outCap_) {
+                auto* replacement = tjAlloc(static_cast<int>(needed));
+                if (!replacement) return -1;
+                tjFree(outBuf_);
+                outBuf_ = replacement;
+                outCap_ = needed;
+            }
+            width_ = w; height_ = h; sampling_ = sampling;
+        }
         unsigned long size = outCap_;
         unsigned char* buf = outBuf_;
         int rc = tjCompress2(handle_, src, w, pitch, h, TJPF_BGRA,
-                             &buf, &size, TJSAMP_420, quality, TJFLAG_FASTDCT);
+                             &buf, &size, sampling, quality, TJFLAG_FASTDCT | TJFLAG_NOREALLOC);
         if (rc != 0) return rc;
-        if (buf != outBuf_) {
-            tjFree(outBuf_);
-            outBuf_ = buf;
-            outCap_ = std::max<unsigned long>(size * 2, initialCapacity());
-        }
         outSize = size;
         return 0;
     }
@@ -647,6 +659,7 @@ private:
     tjhandle handle_ = nullptr;
     unsigned char* outBuf_ = nullptr;
     unsigned long outCap_ = 0;
+    int width_ = 0, height_ = 0, sampling_ = -1;
 };
 
 struct App {
@@ -781,6 +794,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
         kMaxFrameBytes, static_cast<size_t>(kMaxFragCount) * app.cfg.maxPayload);
     // 裸 JPEG 单包不占分片容量；不能因为 max_payload 小而提前降质/丢帧。
     const bool dxjp = app.cfg.isUdp() && app.cfg.udpDxjp;
+    const int sampling = dxjp && app.cfg.jpegDetail ? TJSAMP_440 : TJSAMP_420;
     const bool rawUdp = app.cfg.isUdp() && !dxjp && app.cfg.udpRaw;
     const bool chunkedRaw = rawUdp && app.cfg.udpRawChunked;
     const bool boundedRaw = rawUdp && !chunkedRaw && app.cfg.udpRawLimit != 0;
@@ -894,14 +908,14 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
         unsigned long jpegSize = 0;
         int quality = app.cfg.quality;
         int rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
-                               quality, jpegSize);
+                               quality, sampling, jpegSize);
         if (rc == 0 && jpegSize > maxJpeg) {
             int step = jpegSize > maxJpeg * 2 ? 10 : 5;
             while (rc == 0 && jpegSize > maxJpeg && quality > minQuality) {
                 quality -= step;
                 if (quality < minQuality) quality = minQuality;
                 rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
-                                   quality, jpegSize);
+                                   quality, sampling, jpegSize);
             }
         }
         uint64_t encUs = static_cast<uint64_t>(
@@ -1695,6 +1709,7 @@ int runSender(int argc, char* argv[]) {
                 logLine("[信息] 裸 JPEG 单包上限=%zu 字节，画质按帧大小自动调整，不回退 LSTR。",
                         app.cfg.udpRawLimit);
             }
+            if (app.cfg.udpDxjp) logLine("[DXJP] JPEG sampling=%s", app.cfg.jpegDetail ? "4:4:0" : "4:2:0");
             logLine("[信息] 裁剪=%d 帧率=%d 画质=%d；按 Ctrl+C 退出",
                     app.cfg.crop, app.cfg.fps, app.cfg.quality);
         } else {

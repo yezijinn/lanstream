@@ -70,6 +70,10 @@ Automation::~Automation() {
 bool Automation::connectPhone(const std::string& host, int port, const std::string& token,
                               std::string* error) {
     if(busy()){if(error) *error="请等待当前联调结束";return false;}
+    if (host.find_first_not_of(" \t\r\n") == std::string::npos || port < 1 || port > 65535) {
+        if (error) *error = "请填写手机的本机 IPv4 和 MCP 网关端口（1–65535）";
+        return false;
+    }
     std::string local;
     if (!phone_.connect(host, port, token, &local)) {
         log(L"[phone] connect failed: " + wide(local));
@@ -393,6 +397,11 @@ void Automation::registerServerTools() {
         property(s, "host", "string", "Phone IP.");
         property(s, "port", "integer", "Phone MCP port, default 8765.");
         property(s, "token", "string", "Phone MCP token, optional.");
+        s["required"] = json::Value::array();
+        s["required"].push_back("host");
+        s["properties"]["host"]["minLength"] = 1;
+        s["properties"]["port"]["minimum"] = 1;
+        s["properties"]["port"]["maximum"] = 65535;
         specs.push_back(tool("pc_phone_connect", "Connect phone MCP and list tools.", s));
     }
     {
@@ -467,8 +476,12 @@ void Automation::registerServerTools() {
     });
     server_.setHandler("pc_phone_connect", [this](const json::Value& args) {
         std::string error;
-        const bool ok = connectPhone(args.at("host").asString("192.168.1.34"),
-                                     static_cast<int>(args.at("port").asInt(8765)),
+        const auto& port = args.at("port");
+        if (args.contains("port") && (!port.isNumber() || port.asDouble() < 1 ||
+            port.asDouble() > 65535 || std::floor(port.asDouble()) != port.asDouble()))
+            return errorObject("手机 MCP 端口必须是 1–65535 的整数");
+        const bool ok = connectPhone(args.at("host").asString(),
+                                     static_cast<int>(port.asInt(8765)),
                                      args.at("token").asString(), &error);
         if (!ok) return errorObject(error);
         json::Value value = json::Value::object();

@@ -1,7 +1,7 @@
 请帮我在当前 AI 客户端配置 LanStream 桌面 MCP。手机负责日常主控，电脑负责发画面和经我授权的联调。
 1. 在当前客户端查找用户级 MCP 设置，保留现有服务器。新增或更新名为 lanstream 的 HTTP MCP 服务，地址 {{URL}} 。这是本机回环地址，服务路径必须保留 /mcp。不要把 HTTP 端点当作 stdio 命令。
 2. 若桌面服务设置了令牌，用客户端的安全凭据功能提供 Authorization 的 Bearer 令牌。不要输出令牌、上传配置或把手机 Token 当作桌面 Token。不要擅自开放防火墙或改变监听范围。
-3. 服务未启动时提示我在「自动化」页点「启动服务」。使用客户端原生 MCP 初始化并刷新 tools/list，先只调用 pc_status、pc_sender_status、pc_bench_status。若手机已连接，再用 pc_phone_call，参数 {"name":"app_status","arguments":{}}。报告工具可用性、手机版本、连接和当前任务。客户端不支持 HTTP 时说明缺失能力，未经允许不要安装软件。
+3. 服务未启动时提示我在「自动化」页点「启动服务」。使用客户端原生 MCP 初始化并刷新 tools/list，先只调用 pc_status、pc_sender_status、pc_bench_status。若手机已连接，再用 pc_phone_call，参数 {"name":"app_status","arguments":{}}。需要连接手机时调用 pc_phone_connect，host 必须填手机实际 IPv4，port 填手机 MCP 网关端口。缺少地址时请询问我。报告工具可用性、手机版本、连接和当前任务。客户端不支持 HTTP 时说明缺失能力，未经允许不要安装软件。
 4. 配置结束即停。未获我明确授权，不启动采集、发射、调参、ROOT 或鼠标测试，不更改手机设置。不要假定电脑是 165 Hz 或模型固定为 320。
 5. 若之后我明确要求性能评估，先确认手机前台、选好模型、已停流、鼠标输出关闭、图片已配置。调用 pc_bench_start，参数 {"mode":"assess","seconds":300,"qualityFloor":80,"compareRoot":false}。手机已有 ROOT 开关也会影响评估，先核对。画质最低 70，所有测试不超过 240 FPS。轮询 pc_bench_status 到结束，必要时 pc_bench_stop 并检查恢复。分别报告目标、实发、完成、P95、掉帧和建议。达到上限只写「通过 240 FPS」，不要推断更高值。
 
@@ -32,3 +32,9 @@
 - pc_bench_start {"mode":"throughput","protocol":"ndi","rates":[120,144,165],"sampleSeconds":60,"gpuBoost":true,"gpuFlush":false,"rootLowLatency":true,"rootFloor":true}
 - rootFloor is optional for throughput/matrix with rootLowLatency=true. Omit to follow phone setting. Changes shared CPU cluster minimum while foreground streaming. Only with explicit user permission. Verify root_observed.rootFloorKHz and restoration. JPEG applies only to UDP. Require phone 1.25.0 for rootFloor.
 - Phone config_get/config_set: motionCurve, curveMs, curveSoftness, curveBend. Never enable mouse output for performance tests.
+
+For pc_sender_start and pc_bench_start with UDP images, jpegDetail is optional and boolean. Omit it to use the saved setting. False uses 4:2:0 and true uses 4:4:0. Compare both at equal quality, model, crop and FPS. Record bandwidth, drops and detections separately. Do not pass it for NDI or calibration.
+
+Android 1.27+ edits one binding at a time. Read app_status.slotCount and editingSlot, navigate to key1..key5 only when the slot exists, and verify editingSlot before any per-key edit. Navigation does not simulate a press. Keep the editor unchanged until a trial has completed. Use captureTrace and verifyInput for throughput diagnostics. Use sceneMaxPaintGapUs and gapCaptureDeltaUs to distinguish a slow test window from a slow capture or send.
+
+Fusion validation requires ordinary streaming and a phone profile. Bench, release and stability trials override profiles and use category 2. Do not report their results as head/body fusion tests.

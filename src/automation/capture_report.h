@@ -20,6 +20,7 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
     out["file"]=wideToUtf8(path.wstring());
     std::string line;
     long long previous=0,gap=0,peak=-1,first=0,last=0;
+    long long priorCapture=0, priorTail=0, maxAcquireGap=0, maxAcquireSeq=0, sent=0;
     int bad=0, revisions=0, transitions=0, previousRevision=0;
     std::vector<long long> samples;
     while(std::getline(file,line)){
@@ -49,7 +50,25 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
         if(!first)first=x[1];
         last=x[1];
         if(x[4]){
-            if(previous && x[3]-previous>gap){gap=x[3]-previous;out["gapEndSeq"]=x[0];}
+            ++sent;
+            if (previous && x[3]-previous>gap) {
+                gap=x[3]-previous;
+                out["gapEndSeq"]=x[0];
+                out["gapAtUs"]=x[1]-begin;
+                out["gapCaptureDeltaUs"]=x[1]-priorCapture;
+                out["gapPreviousTailUs"]=priorTail;
+                out["gapReadbackUs"]=x[9]-x[8];
+                out["gapQueueUs"]=x[10]-x[7];
+                out["gapEncodeUs"]=x[2]-x[10];
+                out["gapSocketUs"]=x[3]-x[2];
+                out["gapTailUs"]=x[3]-x[1];
+                out["gapAccumulatedFrames"]=x[6];
+            }
+            if(priorCapture && x[1]-priorCapture>maxAcquireGap){
+                maxAcquireGap=x[1]-priorCapture;maxAcquireSeq=x[0];
+            }
+            priorCapture=x[1];
+            priorTail=x[3]-x[1];
             previous=x[3];
         }
         const auto duration=x[9]-x[8];
@@ -67,6 +86,10 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
         out["inputStable"]=bad==0 && first && !transitions;
     }
     out["malformed"]=bad;out["maxSendGapUs"]=gap;
+    out["maxCaptureGapUs"]=maxAcquireGap;
+    out["maxCaptureGapSeq"]=maxAcquireSeq;
+    out["sentFrames"]=sent;
+    if(last>first && sent>=2)out["sentFps"]=(sent-1)*1000000.0/(last-first);
     out["samples"]=static_cast<int>(samples.size());
     out["spanUs"]=last-first;
     out["valid"]=bad==0 && end>begin && last-first>=(end-begin)*95/100;

@@ -78,11 +78,13 @@ inline int run(IniStore ini, const V& args, std::vector<int> rates,
         for(int rate:{60,90,120,144,165,200,240}) if(rate<=hz) uniqueAdd(rates,rate);
         uniqueAdd(rates,hz);
     }else for(int rate:rates)check(rate<=hz,"rate exceeds actual display Hz");
+    const bool jpegDetail=ini.get("Sender","jpeg_detail","0")=="1";
     auto start=PhoneTrial::arg("phase","matrix_start");
+    start["jpegDetail"]=jpegDetail;
     start["folder"]=wideToUtf8(folder.wstring());start["displayHz"]=hz;
     start["total"]=static_cast<int>(ids.size()*rates.size()*qualities.size());emit(start);
     notice(L"批测结果 "+folder.wstring());
-    report<<"# UDP performance matrix\n\nDisplay "<<hz<<" Hz. Performance only. Worst sampled phone P95, not PC-to-result.\n\n"
+    report<<"# UDP performance matrix\n\nDisplay "<<hz<<" Hz. JPEG "<<(jpegDetail?"4:4:0":"4:2:0")<<". Performance only. Worst sampled phone P95, not PC-to-result.\n\n"
           <<"| Model | Side | JPEG | FPS | Mean FPS | Min FPS | Phone P95 ms | Observed drops | CPU % | Mbps | Stable |\n"
           <<"|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|\n";
     auto select=[&](const std::string& id){
@@ -122,7 +124,7 @@ inline int run(IniStore ini, const V& args, std::vector<int> rates,
                     V row=PhoneTrial::arg("phase","matrix_progress");
                     row["index"]=++index;row["model"]=id;row["name"]=names[id];row["side"]=side;
                     row["sha256"]=info.at("sha256");row["parameters"]=info.at("parameters");
-                    row["rate"]=rate;row["quality"]=quality;row["gpuFlush"]=ini.get("Sender","gpu_flush","0")=="1";
+                    row["rate"]=rate;row["quality"]=quality;row["jpegDetail"]=jpegDetail;row["gpuFlush"]=ini.get("Sender","gpu_flush","0")=="1";
                     row["gpuBoost"]=ini.get("Sender","gpu_boost","0")=="1";
                     row["rootLowLatency"]=ini.get("Automation","bench_root","0")=="1";
                     emit(row);

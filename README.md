@@ -2,11 +2,19 @@
 
 [自动化使用说明](docs/automation-guide.md) · [AI 配置提示词](docs/AI-AGENT-MCP.md)。两份文档内嵌到 EXE，更新后重新构建。测试档位最高 240 FPS。
 
-## 1.26.6
+## 1.26.12
 
-下载 [签名版 LanStream.exe](dist/LanStream.exe)，可用 [SHA-256](dist/SHA256SUMS.txt) 校验。给手机发送画面时选发送端，核对手机地址、画面端口与模型尺寸。使用鼠标联调或自动试调前，在手机「鼠标 → 瞄准设置 → 跟随方向」选择双轴。
+下载 [签名版 LanStream.exe](dist/LanStream.exe)，可用 [SHA-256](dist/SHA256SUMS.txt) 校验。发给 tflite 手机时，尺寸填模型边长。专用 UDP 要先在手机开始接收，再在电脑填写手机地址、画面端口并启动发送。NDI 要先在电脑开始发送，再在手机搜索并选择 LanStream。仅发画面无需 MCP。使用鼠标联调或自动试调前，在手机「键1～键5 → 瞄准设置 → 跟随方向」选择双轴。
+
+专用 UDP 默认使用标准色彩采样。小幅移动时偶尔漏检，可停发后在运行页试用「色彩细节」增强模式。增强会增加带宽，出结果也可能变慢。请在相同画面、尺寸、画质和帧率下对照，原来能稳定识别就保持标准。NDI 不受影响。
 
 从仓库根目录运行 `scripts/build.bat`，生成 `bin/LanStream.exe`。签名构建使用 `scripts/build-signed.ps1`。JPEG 最低质量 70，专用 UDP 默认载荷 1200 B。使用 1400 B 前确认接收端支持。
+
+## KMBoxNet 和 MAKCU 联调
+
+- 仅发送画面无需 MCP。联调时手机 IP 请填当前手机的本机 IPv4，端口填 MCP 网关端口。调用 `pc_phone_connect` 必须指定 `host`，不能依赖测试机地址。
+- 「144/165 闭环」和「实体松键」是联通性诊断，临时使用类别 2、倍率 0.4、关闭自动扳机。更换测试图片后先确认能识别类别 2。这两项不评选日常倍率。
+- 松键测试每档按提示长按一次左键，松开后不要动鼠标，等图消失。按下前的位移保留在 `hid.csv`，不再拖动测试画面。检查左右方向实际行程，额外按键或滚轮会使结果无效。`tests/drift_evidence.cpp` 可离线检查已按设备和时间段筛选的横向计数。
 
 ## 功能
 
@@ -17,7 +25,7 @@ LanStream 是 Windows 局域网画面传输工具。同一个 `LanStream.exe` �
 - Gitee：[https://gitee.com/yezijinn/lanstream/releases](https://gitee.com/yezijinn/lanstream/releases)
 - GitHub：[https://github.com/yezijinn/lanstream/releases](https://github.com/yezijinn/lanstream/releases)
 
-进入发布列表，打开最新版本，在附件下载 `LanStream.exe`。保存到有写入权限的文件夹（如文档目录下的 `LanStream`），双击运行。首次打开时按向导选择角色和连接方式。要在另一台电脑上使用，复制同一个 exe，再选该电脑的角色。配置保存在程序旁的 `config.ini`。
+进入发布列表，打开最新版本，在附件下载 `LanStream.exe`。保存到有写入权限的文件夹（如文档目录下的 `LanStream`），双击运行。首次启动且无配置时，给 tflite 手机使用请点「发给 tflite 手机 · 保存并进入运行页」。这一步不会自动发画面。按手机实际值修改地址、端口和模型边长。两台电脑互传选角色后点「下一步」。要在另一台电脑上使用，复制同一个 exe，再选该电脑的角色。配置保存在程序旁的 `config.ini`。
 
 ## 按接收设备选模式
 
@@ -27,7 +35,7 @@ LanStream 是 Windows 局域网画面传输工具。同一个 `LanStream.exe` �
 | 两台电脑通过专用网线按 MAC 直连 | 「常规」，协议选 ETHER | LanStream「接收端」，协议选 ETHER |
 | 支持「专用 UDP」的手机 APP | 「专用 UDP（DXJP）」 | APP 选「专用 UDP」 |
 | 支持固定分包 OBS UDP 的 APP 或电脑软件 | 「OBS UDP」 | APP 选「OBS UDP」，或电脑软件选「OBS 网络输入 → UDP」 |
-| 支持 NDI 的电脑软件 | 「NDI」 | 刷新 NDI 源，选择发送电脑下的 LanStream |
+| tflite 手机或支持 NDI 的电脑软件 | 「NDI」 | 刷新 NDI 源，选择发送电脑下的 LanStream |
 | 已有 NDI 源，目标软件只收 OBS UDP 或 LSTR | 在源电脑发布 NDI 源 | 副机 LanStream 选「NDI 接收」，再选目标软件支持的转发格式 |
 
 普通 UDP、DXJP 和 OBS UDP 无需安装下面的依赖。网线直连也能用普通 UDP，只要两台电脑的 IPv4 地址可互通。DHCP 不可用时，可为独立网卡分别配置同网段的静态地址，例如 `10.2.2.1/24` 和 `10.2.2.2/24`，直连网卡无需填写网关。
@@ -56,14 +64,15 @@ Ethernet 和 Wi‑Fi 可以混用。若两台设备都连上路由器但无法�
 2. 在副机运行 `ipconfig /all`，记下该网卡的「物理地址」。将它填到主机的目标 MAC，例如 `02:11:22:33:44:55`。两端裁剪尺寸保持一致。先启动接收，再在发送端选择「常规」启动。
 3. 普通链路先用 800 字节分片。只有两端网卡及中间交换设备均支持约 9 KB 巨型帧时，才在两端的网卡高级属性中开启巨型帧，核对链路和 MTU 后试用 8000 字节分片。若更改后断流，恢复 800 字节并逐段排查。
 
-ETHER 依赖同一二层链路。想比较 2.5 GbE 普通 UDP 与 ETHER 巨型帧，可查看 [实测和适用条件](docs/LanStream-测试与验收报告.md)。
+ETHER 依赖同一二层链路。使用巨型帧前，先在诊断页确认全链路的 MTU。
 
 ## 发给手机 APP
 
-1. 手机和电脑接入可互通的局域网。在 APP 的推理页查看本机 IPv4 和端口。若 APP 没显示 IP，可在手机系统的当前 Wi‑Fi 详情查 IPv4。假设 APP 显示 `192.168.1.34` 和 `12345`。
-2. 在 APP 选择「专用 UDP」或「OBS UDP」，启用接收或点击「启动模型推理」。LanStream 发送端「运行」页选择对应的「专用 UDP（DXJP）」或「OBS UDP」。
-3. 在 LanStream 填手机 IP `192.168.1.34`、端口 `12345`。尺寸按 APP 当前模型要求填写，例如边长 416。先用画质 95、30 FPS，点「开始」。手机有稳定画面后逐步尝试 60、120 FPS。
-4. 分包由模式自动处理。OBS UDP 使用固定 1024 字节数据报，最后一包补零。看到色块、断流或黑屏时，先逐项核对协议、模型尺寸、IP 和监听端口，再降低帧率或画质观察。
+1. 手机导入并选中模型。记下模型输入边长，例如 320。手机和电脑接入可互通的局域网。仅收画面无需 MCP。
+2. 专用 UDP。手机在「推理」里选「专用 UDP」，点「开始接收」。电脑选择「专用 UDP（DXJP）」，填写与电脑同一网络的手机 IPv4 和画面端口。填模型边长，可从 JPEG 88、60 FPS 开始。电脑点「开始」。
+3. NDI。电脑先选 NDI，核对边长，帧率至少为 1，点「开始」。手机再搜索 NDI 来源，选择 LanStream 并开始接收。NDI 无需填写目标 IP 和 JPEG 画质。
+4. 看到稳定画面后，在手机点「启动推理」。没有画面先核对模式、地址和端口。尺寸与模型不符时禁止启动推理。需要减轻负载时先降帧率。
+5. tflite 不接收 OBS UDP。其他接收软件如明确要求 OBS UDP，再按下方说明操作。
 
 ## 发给电脑端的第三方接收软件
 
@@ -99,9 +108,7 @@ ETHER 依赖同一二层链路。想比较 2.5 GbE 普通 UDP 与 ETHER 巨型�
 
 ## 诊断与常见问题
 
-![LanStream 诊断页实机截图，左侧选择检查项，右侧显示检测结果、原因和下载入口](docs/images/diagnostics.png)
-
-界面版本不同，布局可能略有变化。在「诊断」左侧点击检查项，按右侧的结果、原因和处理步骤排查。「(可忽略)当前发射模式不调用」表示该项依赖当前模式无需使用。
+在「诊断」左侧点击检查项，按右侧的结果、原因和处理步骤排查。「(可忽略)当前发射模式不调用」表示该项依赖当前模式无需使用。
 
 | 现象 | 先检查什么 |
 | --- | --- |
@@ -115,8 +122,8 @@ ETHER 依赖同一二层链路。想比较 2.5 GbE 普通 UDP 与 ETHER 巨型�
 
 ## 性能与开发
 
-240 FPS 是目标设置。实际帧率和延迟受采集画面、链路、驱动、编码和接收软件影响。[测试与验收报告](docs/LanStream-测试与验收报告.md)记录了逐轮参数、帧率、延迟口径及长稳测试。
+240 FPS 是目标设置。实际帧率和延迟受采集画面、链路、驱动、编码和接收软件影响。可在[自动化说明](docs/automation-guide.md)中查看设备评估与批测流程。
 
-接收端提供本机共享内存 `Local\LanStreamFrame_v1` 和事件 `Local\LanStreamFrameReady_v1`，以 BGRA 存放最新帧。可参考 [读取示例](src/tools/shm_read_example.cpp)。构建、配置与回归测试见 [开发与构建](docs/开发与构建.md)。依赖来源、哈希和签名说明见 [安全说明](docs/SECURITY.md)。
+接收端提供本机共享内存 `Local\LanStreamFrame_v1` 和事件 `Local\LanStreamFrameReady_v1`，以 BGRA 存放最新帧。可参考 [读取示例](src/tools/shm_read_example.cpp)。参见[回归测试](tests/README.md)和[签名版校验值](dist/SHA256SUMS.txt)。
 
 项目采用 GPL-3.0，详见 [许可证](LICENSE)。

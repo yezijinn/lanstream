@@ -139,7 +139,17 @@ LRESULT CALLBACK TargetScene::windowProc(HWND hwnd, UINT message, WPARAM wParam,
                     }
                 }
                 // Keep DXGI active without changing any pixels of the model crop.
-                SetPixelV(dc,0,0,RGB(GetTickCount64() & 255,0,0));
+                // TickCount can repeat on consecutive paints. Every repaint
+                // must change the marker even if the desktop clock is coarse.
+                const auto marker=++scene->pulse_;
+                SetPixelV(dc,0,0,RGB(marker & 255, (marker >> 8) & 255,0));
+                auto now=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (scene->paints_.fetch_add(1)>0) {
+                    const auto gap=now-scene->lastPaintUs_;
+                    if(gap>scene->maxPaintGapUs_.load())scene->maxPaintGapUs_=gap;
+                }
+                scene->lastPaintUs_=now;
             }
             EndPaint(hwnd, &paint);
         }
@@ -373,7 +383,7 @@ void TargetScene::run(std::promise<bool>& ready) {
             // Keep the DXGI heartbeat in the 20 px margin outside the crop.
             constexpr RECT pulse{0,0,1,1};
             InvalidateRect(window, moved ? nullptr : &pulse, FALSE);
-            if (moved && fixedViewport_) UpdateWindow(window);
+            if (!moved || fixedViewport_) UpdateWindow(window);
         }
         Sleep(2);
     }

@@ -1,5 +1,6 @@
 #pragma once
 #include "raw_mouse.h"
+#include "bench_category.h"
 #include "sample_windows.h"
 #include "trial_trace.h"
 #include "assessment.h"
@@ -23,6 +24,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
     if(!events){notice(L"无法写入联调日志");return 2;}
     LARGE_INTEGER hz; QueryPerformanceFrequency(&hz);
     const bool ndi=ini.get("Automation","bench_protocol","udp")=="ndi" && (mode=="throughput" || mode=="modes");
+    const bool jpegDetail=!ndi && ini.get("Sender","jpeg_detail","0")=="1";
     const bool gpuBoost=ini.get("Sender","gpu_boost","0")=="1";
     const bool gpuFlush=ini.get("Sender","gpu_flush","0")=="1";
     const int jpegQuality=std::clamp(std::stoi(ini.get("Automation","bench_quality","88")),70,100);
@@ -172,10 +174,12 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                 status=t.selectIdle(originalId,id);
                 checkTrialStop(cancel);
             }
-        }}
+        }
+        if (needsMouse) checkBenchCategory(model.at("classCount"), t.read("classRules"));
+        }
         meta["captureTrace"]=captureTrace;meta["verifyInput"]=verifyInput;
         if(fastWake!="inherit")meta["fastWake"]=fastWake=="1";
-        meta["gpuBoost"]=gpuBoost;meta["gpuFlush"]=gpuFlush;meta["jpegQuality"]=ndi?0:jpegQuality;
+        meta["jpegDetail"]=jpegDetail;meta["gpuBoost"]=gpuBoost;meta["gpuFlush"]=gpuFlush;meta["jpegQuality"]=ndi?0:jpegQuality;
         meta["protocol"]=ndi?"ndi":"udp";meta["kind"]=mouse.at("kind");meta["version"]=status.at("version");
         meta["mouse"]=mouse.at("status");meta["mode"]=mode; record("start",meta);
         if(mode=="assess" || mode=="scheduler"){
@@ -207,14 +211,19 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             }while(GetTickCount64()<end);
         };
 
-        auto summarize=[&](std::string phase,size_t start,LONGLONG after=0){
-            auto s=raw->sum(start,false,after);
+        auto summarize=[&](std::string phase,size_t start,LONGLONG after=0,size_t end=SIZE_MAX){
+            auto s=raw->sum(start,false,after,end);
             V data=PhoneTrial::arg("moves",s.moves);data["dx"]=s.x;data["dy"]=s.y;
+            if(phase=="release" || phase=="moving"){
+                data["leftExcursion"]=s.drift.left;
+                data["rightExcursion"]=s.drift.right;
+                data["driftVerified"]=s.drift.valid();
+            }
             if(after && s.moves){
                 data["firstAfterMs"]=1000.0*(s.firstMove-after)/hz.QuadPart;
                 data["lastAfterMs"]=1000.0*(s.lastMove-after)/hz.QuadPart;
             }
-            data["down"]=s.down;data["up"]=s.up;record(phase,data);return s;
+            data["down"]=s.down;data["up"]=s.up;data["otherButtons"]=s.otherButtons;record(phase,data);return s;
         };
         wait(300);
         if(needsMouse){
@@ -243,7 +252,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             }
             record("response",response);
             check(!sample.moves || sample.firstMove>=sentAt,"movement before command");
-            check(sample.x==dx && sample.y==dy && !sample.down && !sample.up,"HID delta mismatch or button interference");
+            check(sample.x==dx && sample.y==dy && !sample.down && !sample.up && !sample.otherButtons,"HID delta mismatch or button interference");
             cross[axis]+=value*(axis?sample.y:sample.x);
             energy[axis]+=value*value;
             largest=std::max(largest,std::abs(value));
@@ -252,7 +261,8 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
         record("verified",PhoneTrial::arg("device",hid.device()));
         if(calibration){
             auto quiet=hid.mark();wait(500);
-            check(!summarize("idle",quiet).moves,"unexpected movement after calibration");
+            const auto idle=summarize("idle",quiet);
+            check(!idle.moves && !idle.down && !idle.up && !idle.otherButtons,"标定后仍有位移或按键，请静置鼠标后重测");
             V fit=V::object();fit["xCountsPerUnit"]=cross[0]/energy[0];
             fit["yCountsPerUnit"]=cross[1]/energy[1];fit["verifiedMax"]=largest;
             auto median=[](std::vector<double> values){
@@ -265,7 +275,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             fit["hidSpreadMaxMs"]=*std::max_element(spreadMs.begin(),spreadMs.end());
             traceAttempted=true;trace.finish(hid);record("calibrated",fit);record("completed");return 0;
         }
-        scene.setFeedback([&hid]{return hid.camera();});scene.setPanGain(0.35);
+        scene.setFeedback([&hid]{return hid.camera();});scene.setPanGain(DriftEvidence::pan);
         }
         checkpoint();
         t.set("score",0.4);t.set("iou",0.4);t.set("rootLowLatency",mode=="throughput" && ini.get("Automation","bench_root","0")=="1");
@@ -307,6 +317,8 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
         if(rates.empty() && capacity) rates={60,90,120,144,165,200,240};
         if(rates.empty()) rates=modes?std::vector<int>{165,240}:mode=="throughput"?std::vector<int>{240}:std::vector<int>{144,165};
         for(int rate:rates) {
+            if(mode=="release")raw->waitForLeftPress();
+            const auto rateBegin=needsMouse?raw->mark():0;
             check(rate>=1 && rate<=240,"test FPS outside 1-240");
             checkpoint();
             fps=rate;
@@ -318,7 +330,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             const auto writeConfig=[&](){
                 std::ofstream cfg(path);
                 int payload=ini.get("Sender","dxjp_payload","1200")=="1400"?1400:1200;
-                cfg<<"[Sender]\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<payload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
+                cfg<<"[Sender]\njpeg_detail="<<int(jpegDetail)<<"\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<payload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
                    <<fps<<"\ntarget_ip="<<host<<"\nport="<<port<<"\n";
                 // Match this run only. A finder can still list a previous sender on a stale port.
                 const int trialId=static_cast<int>(GetTickCount64()%2000000000ULL)+1;
@@ -453,7 +465,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                     auto view=t.call("stream_snapshot");
                     for(const auto& box:view.at("detections").asArray()) if(box.at("category").asInt(-1)==2) hasTarget=true;
                 }
-                check(hasTarget,"测试图未识别到类别 2");
+                check(hasTarget,"测试图中心未识别到类别 2。请换图，确认模型尺寸和置信度设置。");
             }
             if(modes){
                 // Rotate the three positions equally. Skip warmup and stale snapshots.
@@ -515,6 +527,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                     try{return t.call("stream_clock");}catch(...){return V();}
                 };
                 const auto first=meter();
+                scene.resetPaintStats();
                 traceBegin=captureClockUs();
                 const auto begin=GetTickCount64();
                 long long maxPoll=0;
@@ -536,6 +549,8 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                 const int requiredWindows=std::max(1,target*rate/180);
                 V summary=PhoneTrial::arg("windows",count);
                 summary["requiredWindows"]=requiredWindows;
+                summary["scenePaints"]=scene.paintCount();
+                summary["sceneMaxPaintGapUs"]=scene.paintGapUs();
                 summary["elapsedMs"]=static_cast<long long>(elapsed);
                 summary["maxHistoryRpcMs"]=maxPoll;
                 summary["sustainedFps"]=count?V(stats.sustained()):V();
@@ -596,7 +611,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                         bool valid=!stopped.moves && fresh(found);
                         int probes=1,stale=fresh(found)?0:1;
                         record("candidate",PhoneTrial::arg("gain",gain/100.0));
-                        scene.setMotion("drift",44,0.75);
+                        scene.setMotion("drift",DriftEvidence::amplitude,0.75);
                         auto mark=hid.mark();
                         auto begin=GetTickCount64();
                         std::vector<double> samples;
@@ -633,7 +648,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                         if(valid){scores[gain]+=mean+0.3*p95;++successes[gain];}
                     }
                 } else if(mode=="release"){
-                    scene.setMotion("drift",44,0.75);
+                    scene.setMotion("drift",DriftEvidence::amplitude,0.75);
                     auto before=t.call("mouse_status");
                     check(before.at("buttons").asInt(-1)==0,"release button before test");
                     long long seq=0;
@@ -644,14 +659,16 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                     size_t heldStart=SIZE_MAX;
                     while(GetTickCount64()<deadline && (heldStart=hid.heldFrom(press,hz.QuadPart*14/10))==SIZE_MAX) wait(10);
                     check(heldStart!=SIZE_MAX,"no physical hold >= 1.4 s");
-                    auto held=summarize("release",heldStart);
-                    check(held.down==1 && held.up==1 && held.moves>0,"missing physical hold/release");
-                    auto start=hid.afterRelease(heldStart);wait(1000);
+                    auto start=hid.afterRelease(heldStart);
+                    auto held=summarize("release",heldStart,0,start);
+                    check(held.down==1 && held.up==1 && !held.otherButtons && held.moves>0,"missing physical hold/release");
+                    wait(1000);
                     const auto tailUp=summarize("after_release",start);
-                    check(!tailUp.down && !tailUp.up,"additional click after release");
+                    check(!tailUp.down && !tailUp.up && !tailUp.otherButtons,"additional click after release");
                     int afterUp=tailUp.moves;
                     notice(L"松键后位移事件 "+std::to_wstring(afterUp));
                     if(afterUp) passed=false;
+                    if(!held.drift.valid()){record("horizontal_motion_unverified");passed=false;notice(L"未验证左右跟随。请检查类别 2 是否始终可见，再静置鼠标重测。");}
                     trace.sample(true);
                     auto after=t.call("mouse_status");
                     check(after.at("connected").asBool() && after.at("buttons").asInt(-1)==0,"phone not released");
@@ -687,11 +704,11 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                             if(box.at("category").asInt(-1)==2)confirmed=true;
                     if(!confirmed){record("fixed_target_missing");passed=false;}
                     record("performance",t.call("performance_latest"));
-                    scene.setMotion("drift",44,0.75);
+                    scene.setMotion("drift",DriftEvidence::amplitude,0.75);
                     start=hid.mark();record("moving_begin");wait(4500);
-                    auto moving=summarize("moving",start).moves;
-                    notice(L"移动靶位移事件 "+std::to_wstring(moving));
-                    if(!moving) passed=false;
+                    auto moving=summarize("moving",start);
+                    notice(L"移动靶位移事件 "+std::to_wstring(moving.moves));
+                    if(!moving.drift.valid()){record("horizontal_motion_unverified");passed=false;notice(L"未验证左右跟随。请检查类别 2 是否始终可见，再静置鼠标重测。");}
                 }
                 record("performance",t.call("performance_latest"));
             }
@@ -703,6 +720,14 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             wait(1000);
             auto tail=summarize("after_stop",beforeStop,stopReply);
             if(tail.moves) passed=false;
+            auto keys=raw->sum(rateBegin);
+            const int expected=mode=="release"?1:0;
+            if(keys.down!=expected || keys.up!=expected || keys.otherButtons){
+                V detail=PhoneTrial::arg("down",keys.down);
+                detail["up"]=keys.up;detail["otherButtons"]=keys.otherButtons;
+                record("button_interference",detail);
+                throw std::runtime_error("本档出现额外按键或滚轮输入，结果无效。请静置鼠标，仅按提示操作");
+            }
             notice(std::to_wstring(rate)+L" FPS 停流后位移事件 "+std::to_wstring(tail.moves));
             }
             if(t.output) t.enable(false);

@@ -114,7 +114,7 @@ enum {
     CMD_YUNMENG_METHOD = 230, CMD_NDI_TUTORIAL_METHOD = 234,
     CMD_NDI_DOWNLOAD = 238, CMD_NDI_BACKUP,
     CMD_DIAG_ITEM_BASE = 300, CMD_ROLE_SENDER = 400, CMD_ROLE_RECEIVER,
-    CMD_PROTO_ETHER, CMD_PROTO_UDP,
+    CMD_PROTO_ETHER, CMD_PROTO_UDP, CMD_WIZ_PHONE,
     // 网卡行用 CMD_WIZ_ADAPTER+i；旧值 119 与 CMD_CLOSE_ERROR/COPY/CLOSE_INFO
     // 连续，第 2/3/4 行会被这些 case 吞掉。移到独立区段避免 ID 冲突。
     CMD_LOG_SCROLL = 405,   // 日志横向滚动条（拖动）
@@ -131,7 +131,7 @@ CMD_AUTO_TARGET_OPEN, CMD_AUTO_TARGET_CLOSE,
 CMD_AUTO_MOTION_STATIC, CMD_AUTO_MOTION_JUMP, CMD_AUTO_MOTION_DRIFT,
 CMD_AUTO_MOTION_RUN, CMD_AUTO_MOTION_FLY,
 CMD_AUTO_CALIBRATE, CMD_AUTO_TUNE_START, CMD_AUTO_TUNE_STOP,
-CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY
+CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL
 };
 
 static FieldDef g_fields[] = {
@@ -206,7 +206,8 @@ struct App {
     int pressId = -1;
     int hoverId = -1;
     int selectedDiag = 0;
-    int wizardStep = 0;        // 0=不显示，1..3=步骤
+    int wizardStep = 0;        // 0=不显示，1..4=步骤
+    bool newInstall = false;
     bool wizardActive = false;
     std::wstring wizardMsg;
     std::vector<AdapterInfo> wizardAdapters;
@@ -497,7 +498,7 @@ static void syncTextFromConfig(App& a) {
     put(F_LISTEN_PORT, std::to_string(a.cfg.listenPort));
     put(F_FWD_IP, a.cfg.forwardIp);
     put(F_FWD_PORT, std::to_string(a.cfg.forwardPort));
-    a.text[F_AUTO_HOST] = utf8ToWide(a.ini.get("Automation", "phone_host", "192.168.1.34"));
+    a.text[F_AUTO_HOST] = utf8ToWide(a.ini.get("Automation", "phone_host", ""));
     a.text[F_AUTO_PORT] = utf8ToWide(a.ini.get("Automation", "phone_port", "8765"));
     a.text[F_AUTO_TOKEN] = utf8ToWide(a.ini.get("Automation", "phone_token", ""));
     a.text[F_AUTO_SRV_PORT] = utf8ToWide(a.ini.get("Automation", "mcp_port", "8791"));
@@ -517,7 +518,7 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
             case F_PROTOCOL: err.next = L"普通网络填 udp，网线直连可填 ether，接收双路填 auto。"; break;
             case F_TARGET_MAC: err.next = L"填接收电脑的 MAC，例如 00:11:22:33:44:55。"; break;
             case F_TARGET_IP:
-            case F_FWD_IP: err.next = L"填目标电脑的 IPv4，例如 192.168.1.20。"; break;
+            case F_FWD_IP: err.next = L"填接收设备的 IPv4，例如 192.168.1.20。"; break;
             default: err.next = L"请填写界面标出的范围 " + std::wstring(f.unit) + L"。"; break;
             }
             err.detail = L"字段=" + std::wstring(f.label) + L" 当前值=" + v +
@@ -535,8 +536,8 @@ static bool collectSettings(App& a, ConfigData& out, AppError& err) {
     }
     if (role == L"sender" && a.text[F_TARGET_IP].empty() &&
         (protocol == L"udp" || a.text[F_TARGET_MAC].empty())) {
-        err = {L"缺少接收电脑的地址", L"发射端还不知道要把画面发给哪台电脑。",
-               protocol == L"udp" ? L"填写接收电脑的 IPv4。" : L"填写接收电脑的 MAC，或填写同网段的 IPv4。",
+        err = {L"缺少接收设备的地址", L"请指定接收画面的手机或电脑。",
+               protocol == L"udp" ? L"填写手机接收页的本机 IPv4 或接收电脑的 IPv4。" : L"填写接收电脑的 MAC，或填写同网段的 IPv4。",
                L"", L"CFG_TARGET_REQUIRED"};
         return false;
     }
@@ -761,9 +762,15 @@ static void drawRunPage(App& a) {
         mode = phoneModeLabel(a.phoneMode);
         line(216, L"连接方式", mode);
         line(240, L"目标", a.text[F_TARGET_IP] + L":" + a.text[F_SENDER_PORT]);
-        line(264, L"自动分包", a.phoneMode == PhoneMode::Dxjp
-             ? L"48 字节帧头 + 最多 1200 字节 JPEG"
-             : L"每包 1024 字节，末包补零");
+        if (a.phoneMode == PhoneMode::Dxjp) {
+            const bool detail = a.ini.get("Sender","jpeg_detail","0")=="1";
+            const bool large = a.ini.get("Sender","dxjp_payload","1200")=="1400";
+            line(264, L"自动分包", large ? L"48 字节帧头 + 最多 1400 字节 JPEG"
+                                        : L"48 字节帧头 + 最多 1200 字节 JPEG");
+            button(a,scaled(a,38,286,138,24),detail ? L"色彩细节：增强" : L"色彩细节：标准",
+                   CMD_JPEG_DETAIL,detail ? C_PRIMARY : C_SURFACE2,!run && !(a.jobs && a.jobs->active()));
+            lineText(a,a.fSmall.Get(),L"小幅移动时漏检可试增强。占用更多带宽，停发后切换。",186,287,C_TEXT2);
+        } else line(264,L"自动分包",L"每包 1024 字节，末包补零");
     } else {
         line(216, L"连接方式", mode);
         line(240, L"网卡", utf8ToWide(a.cfg.adapterGuid.empty() ? std::string("自动选择") : a.cfg.adapterGuid));
@@ -791,8 +798,8 @@ static void drawRunPage(App& a) {
                  : a.phoneMode == PhoneMode::Standard
                  ? L"普通网络预设 800 字节，支持巨型帧的 2.5G 链路可用 8000。"
                  : a.phoneMode == PhoneMode::Ndi
-                     ? L"接收软件刷新 NDI 来源后，选择 LanStream。"
-                     : L"接收软件选择对应输入源。",
+                     ? L"电脑先点「开始」，手机再搜索 NDI 来源，选择 LanStream。"
+                     : a.phoneMode == PhoneMode::Dxjp ? L"手机先选专用 UDP 并开始接收。尺寸填模型边长。" : L"只适用于 OBS UDP 接收端。tflite 手机请选择专用 UDP。",
              38, 382, C_PRIMARY_TEXT);
     if (a.engine.lowFps() && a.ndiReceivePanel) {
         lineText(a, a.fSmall.Get(), L"接收帧率偏低。请检查发送端帧率和网络连接。", 38, 410, C_WARNING);
@@ -865,7 +872,7 @@ static void drawRunPage(App& a) {
         button(a, scaled(a, 1100, 226, 142, 34), L"NDI", CMD_NDI,
                a.phoneMode == PhoneMode::Ndi ? C_PRIMARY : C_SURFACE2, !run);
         if (a.phoneMode != PhoneMode::Standard) {
-            const wchar_t* labels[] = {L"目标 IPv4", L"端口", L"正方形尺寸", L"JPEG 画质", L"帧率"};
+            const wchar_t* labels[] = {L"接收端 IPv4", L"画面端口", L"正方形边长（像素）", L"JPEG 画质（70–100）", a.phoneMode == PhoneMode::Ndi ? L"帧率（至少 1）" : L"帧率（0 不限）"};
             float y = 270.0f;
             for (int i = 0; i < 5; ++i) {
                 if (a.phoneMode == PhoneMode::Ndi && kPhoneFields[i] != F_CROP && kPhoneFields[i] != F_FPS) continue;
@@ -1106,10 +1113,15 @@ static void drawWizard(App& a) {
         button(a, r, L"接收端（显示画面）", CMD_ROLE_RECEIVER,
                !sender ? C_SELECT : C_SURFACE2, true, !sender, a.fBody.Get());
         selectionOutline(a, r, !sender, C_PRIMARY_TEXT);
+        if (sender && a.newInstall) {
+            button(a, scaled(a, 260, 374, 360, 44), L"发给 tflite 手机 · 保存并进入运行页",
+                   CMD_WIZ_PHONE, C_PRIMARY);
+            lineText(a, a.fSmall.Get(), L"默认专用 UDP。进入后填手机 IP、画面端口和模型边长。也可改选 NDI。", 260, 429, C_TEXT2);
+        }
         lineText(a, a.fSmall.Get(), L"当前选择：" + std::wstring(sender ? L"发送端" : L"接收端") +
                  L"（给手机发画面选发送端，手机就是接收端）",
                  212, 468, C_PRIMARY_TEXT);
-        lineText(a, a.fSmall.Get(), L"下一步：选择连接方式", 212, 498, C_TEXT2);
+        lineText(a, a.fSmall.Get(), sender && a.newInstall ? L"两台电脑互传时点「下一步」，继续选择连接方式。" : L"下一步选择连接方式", 212, 498, C_TEXT2);
     } else if (a.wizardStep == 2) {
         lineText(a, a.fHead.Get(), L"2. 选择连接方式和使用的网卡", 212, 180, C_TEXT);
         // 标题在 dlg.top+84=180，协议按钮下移到 222，避免与标题/步骤点重叠。
@@ -1315,14 +1327,14 @@ struct TutorialTopic {
 };
 
 static constexpr TutorialTopic kTutorial[] = {
-    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。先打开接收端，再打开发送端。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n发给 tflite 手机端，请选「专用 UDP（DXJP）」或 NDI。选择专用 UDP 时自动分包，无需手填分片。"},
+    {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。用 UDP 时先启动接收端。用 NDI 时电脑先点「开始」，手机再搜索来源，选择 LanStream 并开始接收。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n发给 tflite 手机端，请选「专用 UDP（DXJP）」或 NDI。选择专用 UDP 时自动分包，无需手填分片。"},
     {L"常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
     {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n裁剪宽度必须等于手机模型宽度。比如 320 × 320 模型就填 320。可先用画质 88、60 帧，确认能推理后再提高帧率。"},
-    {L"OBS UDP", L"适合接收端明确支持 OBS UDP 的情况。先在手机 APP 中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\ntflite 手机端不接收 OBS UDP，请改选「专用 UDP（DXJP）」。其他接收端请按实际要求设置尺寸。"},
+    {L"OBS UDP", L"使用 tflite 时请选「专用 UDP（DXJP）」。以下步骤仅适用于支持 OBS UDP 的接收软件。先在接收软件中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\n尺寸按接收软件的要求设置。"},
     {L"ETHER 直连", L"ETHER 适合两台电脑用网线直接连接。两边都要安装 Npcap，并以管理员身份运行程序。\n\n设置里选择各自接网线的网卡；发送端填写接收电脑网卡的 MAC 地址。先启动接收端，再启动发送端。\n\n普通路由器不会转发这种数据。拿不准时，建议先用普通 UDP。"},
     {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 800。"},
-    {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿可降低帧率、画质或尺寸；测帧率时请播放动态画面。"},
-    {L"接收报错或频繁断联", L"补救的多种不同措施：\n1、进入本程序的【设置】页面，修改分片大小，降低分片数值，例如800。\n2、把UDP原始模式，改为1或者0。\n3、降低质量，比如从100降低到90。"},
+    {L"没有画面或卡顿", L"先检查：一台发送、一台接收；接收端已启动；两边选择的协议一致。\n\nUDP：检查接收设备的 IP、端口及防火墙。手机要连接同一路由器，访客 Wi-Fi 可能阻止互通。ETHER：检查网卡、MAC、Npcap 和管理员权限。\n\n仍不正常时打开「诊断」。卡顿先降帧率或 JPEG 画质。手机推理时尺寸必须与模型一致。测帧率时请播放动态画面。"},
+    {L"接收报错或频繁断联", L"先确认两端协议一致。每次只改一项，观察是否恢复。\n\n专用 UDP 会自动分包。先降低帧率，仍不稳定再降低 JPEG 画质，最低 70。保持模型尺寸不变。\n\n常规 UDP 可在设置中尝试分片 800。NDI 请先降低帧率，检查局域网连接，重新搜索来源。"},
     {L"原神AI 接收画面", nullptr},
     {L"NDI使用教程", nullptr},
 };
@@ -1514,11 +1526,11 @@ static void drawAutomationPage(App& a) {
            CMD_GPU_BOOST,boost?C_PRIMARY:C_SURFACE2,!busy && !a.engine.running());
     lineText(a,a.fSmall.Get(),L"UDP 每组 12 秒 · 报告 logs/matrix-*",893,298,C_TEXT2);
     const int baseY = 404;
-    card(a, scaled(a, 20, baseY, 600, 340), L"目标场景与校准");
-    inputBox(a, scaled(a, 42, baseY + 44, 400, 30), F_AUTO_IMAGE, L"目标图片");
+    card(a, scaled(a, 20, baseY, 600, 340), L"测试图与鼠标校准");
+    inputBox(a, scaled(a, 42, baseY + 44, 400, 30), F_AUTO_IMAGE, L"测试图片");
     button(a, scaled(a, 452, baseY + 44, 90, 30), L"浏览", CMD_AUTO_BROWSE, C_SURFACE2);
-    button(a, scaled(a, 42, baseY + 86, 130, 30), L"打开目标", CMD_AUTO_TARGET_OPEN, C_PRIMARY);
-    button(a, scaled(a, 182, baseY + 86, 130, 30), L"关闭目标", CMD_AUTO_TARGET_CLOSE, C_SURFACE2);
+    button(a, scaled(a, 42, baseY + 86, 130, 30), L"打开测试图", CMD_AUTO_TARGET_OPEN, C_PRIMARY);
+    button(a, scaled(a, 182, baseY + 86, 130, 30), L"关闭测试图", CMD_AUTO_TARGET_CLOSE, C_SURFACE2);
     button(a, scaled(a, 42, baseY + 128, 96, 30), L"静止", CMD_AUTO_MOTION_STATIC, C_SURFACE2);
     button(a, scaled(a, 146, baseY + 128, 96, 30), L"跳跃", CMD_AUTO_MOTION_JUMP, C_SURFACE2);
     button(a, scaled(a, 250, baseY + 128, 96, 30), L"飘飞", CMD_AUTO_MOTION_FLY, C_SURFACE2);
@@ -1540,6 +1552,8 @@ static void drawAutomationPage(App& a) {
         lineText(a, a.fSmall.Get(), line, 42, baseY + 238, C_SUCCESS_TEXT);
     }
 
+    lineText(a, a.fSmall.Get(), L"双帧率试调、闭环和松键只测类别 2。请先在手机允许该类。", 42, baseY + 270, C_TEXT2);
+    lineText(a, a.fSmall.Get(), L"验证头身融合请正常发画面，用手机上的按键。试调不会验证融合。", 42, baseY + 296, C_TEXT2);
     card(a, scaled(a, 640, baseY, 620, 340), L"自动调参 ·「试调并推荐」需先启动手机推理");
     button(a, scaled(a, 662, baseY + 44, 140, 32), L"试调并推荐", CMD_AUTO_TUNE_START, C_PRIMARY,
            !a.automation.tuning());
@@ -1680,6 +1694,7 @@ static void wizardApply(App& a) {
         return;
     }
     a.cfg.readFrom(a.ini);
+    a.newInstall = false;
     a.preview.reset();  // 向导完成后角色/配置可能改变，避免沿用旧映射
     syncTextFromConfig(a);
     a.wizardActive = false;
@@ -2128,11 +2143,13 @@ static void handleCommand(App& a, int id) {
     case CMD_TAB_DIAG: a.tab = 1; refreshSelectedDiagnostics(a); break;
     case CMD_TAB_SET: a.tab = 2; break;
     case CMD_TAB_AUTO: a.tab = 4; break;
+    case CMD_JPEG_DETAIL:
     case CMD_GPU_BOOST:
     case CMD_GPU_FLUSH: {
-        if(a.engine.running())break;
+        if(a.engine.running() || (a.jobs && a.jobs->active()))break;
         auto updated=a.ini;
-        const char* option=id==CMD_GPU_BOOST?"gpu_boost":"gpu_flush";
+        const char* option=id==CMD_JPEG_DETAIL?"jpeg_detail":
+                           id==CMD_GPU_BOOST?"gpu_boost":"gpu_flush";
         updated.set("Sender",option,a.ini.get("Sender",option,"0")=="1"?"0":"1");
         AppError err;
         if(updated.save(err))a.ini=std::move(updated);
@@ -2202,7 +2219,7 @@ static void handleCommand(App& a, int id) {
         std::string error;
         if (!a.automation.openTarget(a.text[F_AUTO_IMAGE], &error)) {
             AppError e;
-            e.what = L"目标图片打开失败";
+            e.what = L"测试图片打开失败";
             e.why = utf8ToWide(error);
             e.next = L"选择一张 png/jpg/bmp 图片后重试。";
             showError(a, e);
@@ -2232,7 +2249,7 @@ static void handleCommand(App& a, int id) {
             AppError e;
             e.what = L"不能开始调参";
             e.why = utf8ToWide(error);
-            e.next = L"先连接手机并打开目标图片。";
+            e.next = L"先连接手机，再点「打开测试图」。";
             showError(a, e);
         }
         break;
@@ -2247,7 +2264,7 @@ static void handleCommand(App& a, int id) {
     case CMD_ASSESS: case CMD_BENCH: case CMD_RELEASE_CHECK: case CMD_RATE: case CMD_MODES: case CMD_KM_TUNE: {
         if(a.engine.running() || a.automation.calibrating() || a.automation.tuning() ||
            a.automation.targetVisible() || !a.jobs){
-            setNotice(a,L"请先停止发射、关闭目标窗口和其他测试");break;
+            setNotice(a,L"请先停止发射，关闭测试图和其他测试");break;
         }
         AppError err;
         if(a.text[F_AUTO_IMAGE].empty()) browseTargetImage(a);
@@ -2497,6 +2514,7 @@ static void handleCommand(App& a, int id) {
         break;
     }
     case CMD_WIZARD: {
+        a.newInstall = !a.ini.exists();
         if (a.engine.running()) {
             AppError err;
             err.what = L"引擎正在运行，不能重新配置";
@@ -2526,6 +2544,32 @@ static void handleCommand(App& a, int id) {
                  L"作者主页 https://github.com/yezijinn");
         break;
     case CMD_WIZ_BACK: if (a.wizardStep > 1) --a.wizardStep; break;
+    case CMD_WIZ_PHONE: {
+        if (!a.wizardActive || a.wizardStep != 1 || !wizardIsSender(a) || a.ini.exists()) break;
+        // Fresh installs only. Do not start capture or assume a peer address.
+        IniStore initial = a.ini;
+        ConfigData cfg;
+        cfg.role = "sender";
+        cfg.senderProtocol = "udp";
+        cfg.udpDxjp = true;
+        cfg.crop = 320;
+        cfg.quality = 88;
+        cfg.fps = 60;
+        cfg.port = 12345;
+        cfg.forwardPort = 0;
+        cfg.writeTo(initial);
+        AppError err;
+        if (!initial.save(err)) { showError(a, err); break; }
+        a.newInstall = false;
+        a.ini = std::move(initial);
+        a.cfg.readFrom(a.ini);
+        a.wizardActive = false;
+        a.wizardStep = 0;
+        a.tab = 0;
+        syncTextFromConfig(a);
+        setNotice(a, L"请填写手机接收页的本机 IPv4 和端口，核对模型边长后再点「开始」。");
+        break;
+    }
     case CMD_WIZ_CANCEL: {
         // 取消不改已保存角色：仅恢复向导输入，不动 a.cfg / 配置文件。
         a.wizardActive = false;
@@ -2585,6 +2629,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         a.jobs=std::make_unique<automation::DesktopJobs>(a.automation);
         a.jobs->install(guiConfigPath());
         bool loaded = a.ini.load(guiConfigPath(), err);
+        a.newInstall = !loaded && !a.ini.exists();
         if (loaded) a.cfg.readFrom(a.ini);
         if (!loaded && (hasConfigOverride() || a.ini.exists())) {
             showError(a, err);

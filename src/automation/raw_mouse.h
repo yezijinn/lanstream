@@ -1,5 +1,6 @@
 #pragma once
 #include "../gui/gui.h"
+#include "drift_evidence.h"
 #include <atomic>
 #include <future>
 #include <thread>
@@ -16,6 +17,7 @@ class RawMouse {
     std::atomic<bool> quit{false};
     HANDLE selected=nullptr;
     POINT position{};
+    bool waitForPress=false;
     static LRESULT CALLBACK receive(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         if(msg==WM_INPUT) {
             auto* self=reinterpret_cast<RawMouse*>(GetWindowLongPtrW(w,GWLP_USERDATA));
@@ -28,14 +30,20 @@ class RawMouse {
                 LARGE_INTEGER tick; QueryPerformanceCounter(&tick);
                 std::lock_guard<std::mutex> lock(self->mutex);
                 self->file<<tick.QuadPart<<','<<dev<<','<<m.lLastX<<','<<m.lLastY<<','<<m.usButtonFlags<<'\n';
-                if(dev && dev==self->selected){ self->position.x+=m.lLastX;self->position.y+=m.lLastY; }
+                if(dev && dev==self->selected){
+                    // Keep all raw events, but positioning the pointer before a
+                    // release test must not drag the scene out of the crop.
+                    if(m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)self->waitForPress=false;
+                    if(!self->waitForPress){ self->position.x+=m.lLastX;self->position.y+=m.lLastY; }
+                }
                 self->events.push_back({dev,m.lLastX,m.lLastY,m.usButtonFlags,tick.QuadPart});
             }
         }
         return DefWindowProcW(w,msg,wp,lp);
     }
 public:
-    struct Sum { int moves=0,x=0,y=0,down=0,up=0; LONGLONG firstMove=0,lastMove=0; };
+    void waitForLeftPress(){std::lock_guard<std::mutex> l(mutex);waitForPress=true;}
+    struct Sum { DriftEvidence drift; int moves=0,x=0,y=0,down=0,up=0,otherButtons=0; LONGLONG firstMove=0,lastMove=0; };
     explicit RawMouse(const std::filesystem::path& path):file(path) {
         if(!file) throw std::runtime_error("HID log unavailable");
         file<<"qpc,device,dx,dy,buttons\n";
@@ -71,10 +79,10 @@ public:
         }
     }
     size_t mark(){std::lock_guard<std::mutex> l(mutex);return events.size();}
-    Sum sum(size_t start,bool identify=false,LONGLONG after=0) {
+    Sum sum(size_t start,bool identify=false,LONGLONG after=0,size_t end=SIZE_MAX) {
         std::lock_guard<std::mutex> l(mutex);
         Sum s;
-        for(size_t i=start;i<events.size();++i) {
+        for(size_t i=start;i<events.size() && i<end;++i) {
             const auto& e=events[i];
             if(e.tick<=after)continue;
             if(identify && e.device && (e.x||e.y)) {
@@ -87,8 +95,10 @@ public:
                 ++s.moves;s.lastMove=e.tick;
             }
             s.x+=e.x; s.y+=e.y;
+            s.drift.add(e.x);
             if(e.buttons&RI_MOUSE_LEFT_BUTTON_DOWN) ++s.down;
             if(e.buttons&RI_MOUSE_LEFT_BUTTON_UP) ++s.up;
+            if(e.buttons & ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP)) ++s.otherButtons;
         }
         return s;
     }

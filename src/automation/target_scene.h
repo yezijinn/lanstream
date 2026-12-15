@@ -25,6 +25,9 @@ std::vector<unsigned char> benchmarkCrop(const std::wstring& path, int side);
 class TargetScene {
 public:
     TargetScene() = default;
+    void resetPaintStats() { maxPaintGapUs_=0; paints_=0; }
+    long long paintGapUs() const { return maxPaintGapUs_.load(); }
+    int paintCount() const { return paints_.load(); }
     ~TargetScene();
     TargetScene(const TargetScene&) = delete;
     TargetScene& operator=(const TargetScene&) = delete;
@@ -59,6 +62,11 @@ private:
 
     std::chrono::steady_clock::time_point motionStart_;
     int sampleMs_=-1;
+    // Written on the scene thread only. Expose aggregates to throughput trials.
+    long long lastPaintUs_ = 0;
+    unsigned pulse_ = 0;
+    std::atomic<long long> maxPaintGapUs_{0};
+    std::atomic<int> paints_{0};
     std::atomic<HWND> hwnd_{nullptr};
     HDC memory_ = nullptr;
     HBITMAP bitmap_ = nullptr;

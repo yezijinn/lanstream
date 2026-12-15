@@ -30,11 +30,12 @@ class DesktopJobs {
         if(!ini.load(config,error))throw std::runtime_error("save local configuration first");
         return ini;
     }
-    std::atomic<bool> sendingNdi{false};
+    std::atomic<bool> sendingNdi{false}, sendingDetail{false};
     V senderStatus(){
         bool live=sender.running();
         sending=live;
         V v=PhoneTrial::arg("running",live);
+        if(live && !sendingNdi)v["jpegDetail"]=sendingDetail.load();
         if(live){v["protocol"]=sendingNdi?"ndi":"udp";sender.refreshLog();v["fps"]=sender.fps();v["pid"]=static_cast<int>(sender.pid());}
         v["log"]=wideToUtf8(sender.logPath());
         return v;
@@ -47,6 +48,9 @@ class DesktopJobs {
         auto protocol=args.contains("protocol")?args.at("protocol").asString():"udp";
         if(protocol!="udp" && protocol!="ndi")return fail("bad protocol");
         bool ndi=protocol=="ndi";
+        if(args.contains("jpegDetail") && (!args.at("jpegDetail").isBool() || ndi))
+            return fail("jpegDetail requires UDP and a boolean value");
+        bool detail=!ndi && args.at("jpegDetail").asBool(ini.get("Sender","jpeg_detail","0")=="1");
         auto host=ini.get("Automation","phone_host",ini.get("Sender","target_ip"));
         IN_ADDR ip{};
         if(!ndi && InetPtonA(AF_INET,host.c_str(),&ip)!=1)return fail("configure phone IPv4 locally");
@@ -79,12 +83,13 @@ class DesktopJobs {
         auto path=fs::path(exeDir())/L"logs"/L"mcp-sender.ini";
         fs::create_directories(path.parent_path());
         std::ofstream out(path);
-        out<<"[Sender]\ngpu_boost="<<int(boost)<<"\ngpu_flush="<<int(flush)<<"\nndi="<<(ndi?1:0)<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ndxjp_payload="
+        out<<"[Sender]\njpeg_detail="<<int(detail)<<"\ngpu_boost="<<int(boost)<<"\ngpu_flush="<<int(flush)<<"\nndi="<<(ndi?1:0)<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ndxjp_payload="
             <<(ini.get("Sender","dxjp_payload")=="1400"?1400:1200)
             <<"\ntarget_ip="<<host<<"\nport="<<port<<"\ncrop="<<crop<<"\nquality="<<quality<<"\nfps="<<fps<<"\n";
         out.close();AppError err;
         if(!out || !sender.start(L"sender",path.wstring(),err))return fail("sender start failed");
         sendingNdi=ndi;
+        sendingDetail=detail;
         sending=true;
         Sleep(200);
         auto v=senderStatus();v["gpuBoost"]=boost;v["ok"]=v.at("running").asBool();
@@ -193,6 +198,11 @@ class DesktopJobs {
         if(args.contains("gpuBoost")){
             if(!args.at("gpuBoost").isBool())return fail("gpuBoost must be boolean");
             ini.set("Sender","gpu_boost",args.at("gpuBoost").asBool()?"1":"0");
+        }
+        if(args.contains("jpegDetail")){
+            if(!args.at("jpegDetail").isBool() || protocol!="udp" || mode=="calibrate")
+                return fail("jpegDetail requires a UDP image test and a boolean value");
+            ini.set("Sender","jpeg_detail",args.at("jpegDetail").asBool()?"1":"0");
         }
         if(args.contains("gpuFlush")){
             if(!args.at("gpuFlush").isBool())return fail("gpuFlush must be boolean");
@@ -309,13 +319,13 @@ public:
             };
             add("pc_sender_start","Send DXJP to saved phone or publish NDI LanStream on LAN (protocol=ndi). Defaults to phone model/UDP port, JPEG 88 and display Hz (max 240). Provide crop and port for offline use.",
                 [this](const V& a){return startSender(a);},
-                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"fps":{"type":"integer","minimum":1,"maximum":240},"port":{"type":"integer"},"quality":{"type":"integer","minimum":70,"maximum":100},"crop":{"type":"integer"}})");
+                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"jpegDetail":{"type":"boolean"},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"fps":{"type":"integer","minimum":1,"maximum":240},"port":{"type":"integer"},"quality":{"type":"integer","minimum":70,"maximum":100},"crop":{"type":"integer"}})");
             add("pc_sender_status","MCP sender process, rate and log.",[this](const V&){return senderStatus();});
             add("pc_sender_stop","Stop MCP sender only.",[this](const V&){
                 AppError err;if(!sender.stop(err))return fail("stop failed");return senderStatus();});
             add("pc_bench_start","tune stability=true moves the mouse to compare slow/fast, stop and motionCurve on/off; gainPercent=100 means 1x, optional curveSoftness and curveBend; no automatic write. throughput/tune: optional modelId temporarily switches local model and restores it. requireZeroDrops rejects any observed window drops. matrix sweeps local models x qualities x rates on UDP, restores selection. scheduler (requires compareRoot=true), assess, modes, capacity, throughput do not move mouse. Poll status.",
                 [this](const V& a){return startTest(a);},
-                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"modelId":{"type":"string","minLength":1,"maxLength":128},"gainPercent":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"integer","minimum":20,"maximum":160}},"stability":{"type":"boolean"},"curveSoftness":{"type":"number","minimum":0,"maximum":0.8},"curveBend":{"type":"number","minimum":-0.25,"maximum":0.25},"requireZeroDrops":{"type":"boolean"},"fastWake":{"type":"boolean"},"captureTrace":{"type":"boolean"},"verifyInput":{"type":"boolean"},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"quality":{"type":"integer","minimum":70,"maximum":100},"rootLowLatency":{"type":"boolean"},"rootFloor":{"type":"boolean"},"sampleSeconds":{"type":"integer","minimum":10,"maximum":180},"modelIds":{"type":"array","items":{"type":"string"}},"qualities":{"type":"array","items":{"type":"integer","minimum":70,"maximum":100}},"mode":{"type":"string","enum":["matrix","calibrate","loop","release","tune","throughput","modes","capacity","assess","scheduler"]},"displayHz":{"type":"integer","minimum":24,"maximum":1000},"qualityFloor":{"type":"integer","minimum":70,"maximum":88},"seconds":{"type":"integer","minimum":180,"maximum":3600},"compareRoot":{"type":"boolean"},"referenceFps":{"type":"integer","minimum":60,"maximum":240},"udpPolicy":{"type":"string","enum":["auto","system","fast"]},"rates":{"type":"array","items":{"type":"integer","minimum":30,"maximum":240},"maxItems":8}})");
+                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"modelId":{"type":"string","minLength":1,"maxLength":128},"gainPercent":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"integer","minimum":20,"maximum":160}},"stability":{"type":"boolean"},"curveSoftness":{"type":"number","minimum":0,"maximum":0.8},"curveBend":{"type":"number","minimum":-0.25,"maximum":0.25},"requireZeroDrops":{"type":"boolean"},"fastWake":{"type":"boolean"},"captureTrace":{"type":"boolean"},"verifyInput":{"type":"boolean"},"jpegDetail":{"type":"boolean"},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"quality":{"type":"integer","minimum":70,"maximum":100},"rootLowLatency":{"type":"boolean"},"rootFloor":{"type":"boolean"},"sampleSeconds":{"type":"integer","minimum":10,"maximum":180},"modelIds":{"type":"array","items":{"type":"string"}},"qualities":{"type":"array","items":{"type":"integer","minimum":70,"maximum":100}},"mode":{"type":"string","enum":["matrix","calibrate","loop","release","tune","throughput","modes","capacity","assess","scheduler"]},"displayHz":{"type":"integer","minimum":24,"maximum":1000},"qualityFloor":{"type":"integer","minimum":70,"maximum":88},"seconds":{"type":"integer","minimum":180,"maximum":3600},"compareRoot":{"type":"boolean"},"referenceFps":{"type":"integer","minimum":60,"maximum":240},"udpPolicy":{"type":"string","enum":["auto","system","fast"]},"rates":{"type":"array","items":{"type":"integer","minimum":30,"maximum":240},"maxItems":8}})");
             add("pc_bench_status","Progress, events, rateCandidates after restoration and final passed flag. Single-rate candidates are not an all-rate recommendation.",[this](const V&){return status();});
             add("pc_bench_stop","Cancel current test, optional string jobId prevents stale stops. Poll until restored.",[this](const V& args){return stopTest("mcp",args);},R"({"jobId":{"type":"string","minLength":1}})");
         };
