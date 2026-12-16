@@ -1,29 +1,18 @@
-# LanStream
+# LanStream · Windows
 
-[自动化使用说明](docs/automation-guide.md) · [AI 配置提示词](docs/AI-AGENT-MCP.md)。两份文档内嵌到 EXE，更新后重新构建。测试档位最高 240 FPS。
+[更新日志](更新日志.md) · [GitHub 下载](https://github.com/yezijinn/lanstream/releases/tag/20261216) · [Gitee 下载](https://gitee.com/yezijinn/lanstream/releases/tag/20261216)
 
-## 1.26.12
+新版手机端可在专用 UDP 停发后打开「并行解码」。旧 APP 请保持关闭，优先用兼容分片 1200。[使用与真机对照](docs/DXJP-并行解码.md)
 
-下载 [签名版 LanStream.exe](dist/LanStream.exe)，可用 [SHA-256](dist/SHA256SUMS.txt) 校验。发给 tflite 手机时，尺寸填模型边长。专用 UDP 要先在手机开始接收，再在电脑填写手机地址、画面端口并启动发送。NDI 要先在电脑开始发送，再在手机搜索并选择 LanStream。仅发画面无需 MCP。使用鼠标联调或自动试调前，在手机「键1～键5 → 瞄准设置 → 跟随方向」选择双轴。
-
-专用 UDP 默认使用标准色彩采样。小幅移动时偶尔漏检，可停发后在运行页试用「色彩细节」增强模式。增强会增加带宽，出结果也可能变慢。请在相同画面、尺寸、画质和帧率下对照，原来能稳定识别就保持标准。NDI 不受影响。
-
-从仓库根目录运行 `scripts/build.bat`，生成 `bin/LanStream.exe`。签名构建使用 `scripts/build-signed.ps1`。JPEG 最低质量 70，专用 UDP 默认载荷 1200 B。使用 1400 B 前确认接收端支持。
-
-## KMBoxNet 和 MAKCU 联调
-
-- 仅发送画面无需 MCP。联调时手机 IP 请填当前手机的本机 IPv4，端口填 MCP 网关端口。调用 `pc_phone_connect` 必须指定 `host`，不能依赖测试机地址。
-- 「144/165 闭环」和「实体松键」是联通性诊断，临时使用类别 2、倍率 0.4、关闭自动扳机。更换测试图片后先确认能识别类别 2。这两项不评选日常倍率。
-- 松键测试每档按提示长按一次左键，松开后不要动鼠标，等图消失。按下前的位移保留在 `hid.csv`，不再拖动测试画面。检查左右方向实际行程，额外按键或滚轮会使结果无效。`tests/drift_evidence.cpp` 可离线检查已按设备和时间段筛选的横向计数。
-
-## 功能
+连接手机时会检查网关端口，错误时请核对手机「鼠标 → 模型与配置 → MCP 网关」。
 
 LanStream 是 Windows 局域网画面传输工具。同一个 `LanStream.exe` 可以当发送端或接收端。发送端采集显示器中央的正方形区域，可发给另一台电脑、兼容的手机 APP，或本机监听的程序。接收端可以预览画面、将最新帧交给本机程序，或转发给其他接收软件。另有独立全屏 PNG 截图和 HzBox 动态测试窗口。
 
+[手机收流](#发给手机-app) · [双电脑互传](#两台电脑互传) · [自动化手册](docs/automation-guide.md) · [AI 配置提示词](docs/AI-AGENT-MCP.md) · [故障排查](#诊断与常见问题)
+
 ## 下载
 
-- Gitee：[https://gitee.com/yezijinn/lanstream/releases](https://gitee.com/yezijinn/lanstream/releases)
-- GitHub：[https://github.com/yezijinn/lanstream/releases](https://github.com/yezijinn/lanstream/releases)
+[GitHub 发布列表](https://github.com/yezijinn/lanstream/releases) · [Gitee 发布列表](https://gitee.com/yezijinn/lanstream/releases) · [仓库签名版](dist/LanStream.exe) · [仓库版校验值](dist/SHA256SUMS.txt)
 
 进入发布列表，打开最新版本，在附件下载 `LanStream.exe`。保存到有写入权限的文件夹（如文档目录下的 `LanStream`），双击运行。首次启动且无配置时，给 tflite 手机使用请点「发给 tflite 手机 · 保存并进入运行页」。这一步不会自动发画面。按手机实际值修改地址、端口和模型边长。两台电脑互传选角色后点「下一步」。要在另一台电脑上使用，复制同一个 exe，再选该电脑的角色。配置保存在程序旁的 `config.ini`。
 
@@ -74,6 +63,12 @@ ETHER 依赖同一二层链路。使用巨型帧前，先在诊断页确认全�
 4. 看到稳定画面后，在手机点「启动推理」。没有画面先核对模式、地址和端口。尺寸与模型不符时禁止启动推理。需要减轻负载时先降帧率。
 5. tflite 不接收 OBS UDP。其他接收软件如明确要求 OBS UDP，再按下方说明操作。
 
+### 手机联调
+
+- 画面端口和 MCP 网关端口用途不同。仅做自动化时才需要连接网关。参见[按钮说明](docs/automation-guide.md)。
+- 小幅移动偶尔漏框时，可停发后把「色彩细节」从标准切到增强，保持其余设置一致再比较。增强会增加带宽，可能增加延迟，仅用于专用 UDP。
+- 实体松键测试保留按下前的 HID 记录。可用 tests/drift_evidence.cpp 离线检查按设备和时段筛选的横向计数。
+
 ## 发给电脑端的第三方接收软件
 
 ### OBS UDP 直发
@@ -122,8 +117,16 @@ ETHER 依赖同一二层链路。使用巨型帧前，先在诊断页确认全�
 
 ## 性能与开发
 
+从仓库根目录运行 `scripts/build.bat` 生成 `bin/LanStream.exe`。签名构建用 `scripts/build-signed.ps1`。自动化手册与 AI 提示词内嵌到 EXE，文档修改在下次构建后才进入程序。
+
+JPEG 画质下限 70，专用 UDP 默认载荷 1200 B。使用 1400 B 前确认接收端支持。
+
 240 FPS 是目标设置。实际帧率和延迟受采集画面、链路、驱动、编码和接收软件影响。可在[自动化说明](docs/automation-guide.md)中查看设备评估与批测流程。
 
 接收端提供本机共享内存 `Local\LanStreamFrame_v1` 和事件 `Local\LanStreamFrameReady_v1`，以 BGRA 存放最新帧。可参考 [读取示例](src/tools/shm_read_example.cpp)。参见[回归测试](tests/README.md)和[签名版校验值](dist/SHA256SUMS.txt)。
 
 项目采用 GPL-3.0，详见 [许可证](LICENSE)。
+
+### 旧版 APP 如何收专用 UDP
+
+在发射页面选择专用 UDP。停止发射后点击连接信息里的分片按钮，旧 APP 用「兼容分片 1200」。新 APP 可试「标准分片 1400」。两端端口相同，画面尺寸与模型一致。若切换后无法收图，改回 1200。[实测记录](docs/DXJP-兼容与低帧率复测.md)

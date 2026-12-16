@@ -131,7 +131,7 @@ CMD_AUTO_TARGET_OPEN, CMD_AUTO_TARGET_CLOSE,
 CMD_AUTO_MOTION_STATIC, CMD_AUTO_MOTION_JUMP, CMD_AUTO_MOTION_DRIFT,
 CMD_AUTO_MOTION_RUN, CMD_AUTO_MOTION_FLY,
 CMD_AUTO_CALIBRATE, CMD_AUTO_TUNE_START, CMD_AUTO_TUNE_STOP,
-CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL
+CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL, CMD_DXJP_SIZE, CMD_JPEG_RESTART
 };
 
 static FieldDef g_fields[] = {
@@ -765,11 +765,16 @@ static void drawRunPage(App& a) {
         if (a.phoneMode == PhoneMode::Dxjp) {
             const bool detail = a.ini.get("Sender","jpeg_detail","0")=="1";
             const bool large = a.ini.get("Sender","dxjp_payload","1200")=="1400";
-            line(264, L"自动分包", large ? L"48 字节帧头 + 最多 1400 字节 JPEG"
-                                        : L"48 字节帧头 + 最多 1200 字节 JPEG");
+            button(a,scaled(a,38,260,138,24),large ? L"标准分片 1400" : L"兼容分片 1200",
+                   CMD_DXJP_SIZE,C_SURFACE2,!run && !(a.jobs && a.jobs->active()));
+            lineText(a,a.fSmall.Get(),large ? L"旧版收不到画面？停发后点左侧切回 1200。" :
+                     L"旧版优先用 1200。停发后点左侧可试 1400。",186,262,C_TEXT2);
             button(a,scaled(a,38,286,138,24),detail ? L"色彩细节：增强" : L"色彩细节：标准",
                    CMD_JPEG_DETAIL,detail ? C_PRIMARY : C_SURFACE2,!run && !(a.jobs && a.jobs->active()));
-            lineText(a,a.fSmall.Get(),L"小幅移动时漏检可试增强。占用更多带宽，停发后切换。",186,287,C_TEXT2);
+            const bool restart=a.ini.get("Sender","jpeg_restart","0")=="1";
+            button(a,scaled(a,186,286,152,24),restart ? L"并行解码：开" : L"并行解码：关",
+                   CMD_JPEG_RESTART,restart ? C_PRIMARY : C_SURFACE2,!run && !(a.jobs && a.jobs->active()));
+            lineText(a,a.fSmall.Get(),L"新版手机端可试，旧版保持关闭。",348,287,C_TEXT2);
         } else line(264,L"自动分包",L"每包 1024 字节，末包补零");
     } else {
         line(216, L"连接方式", mode);
@@ -1451,12 +1456,31 @@ static void drawScreenshotPage(App& a) {
                  42, 634, C_TEXT2);
 }
 
-static bool saveAutomationSettings(App& a, AppError& err) {
-    a.ini.set("Automation", "phone_host", wideToUtf8(a.text[F_AUTO_HOST]));
-    a.ini.set("Automation", "phone_port", wideToUtf8(a.text[F_AUTO_PORT]));
-    a.ini.set("Automation", "phone_token", wideToUtf8(a.text[F_AUTO_TOKEN]));
-    a.ini.set("Automation", "mcp_port", wideToUtf8(a.text[F_AUTO_SRV_PORT]));
-    a.ini.set("Automation", "mcp_token", wideToUtf8(a.text[F_AUTO_SRV_TOKEN]));
+static bool automationPort(App& a, int field, int& port, AppError& err) {
+    if (parseInt(wideToUtf8(a.text[field]), 1, 65535, port)) return true;
+    const bool phone = field == F_AUTO_PORT;
+    err.what = phone ? L"手机 MCP 端口无效" : L"电脑 MCP 端口无效";
+    err.why = L"端口必须是 1–65535 的整数。";
+    err.next = phone ? L"在手机「鼠标 → 模型与配置 → MCP 网关」查看端口，通常为 8765。不要填画面端口。"
+                     : L"请检查第二行的电脑端口，默认 8791。";
+    return false;
+}
+
+static bool saveAutomationSettings(App& a, AppError& err, bool explicitSave = false) {
+    int phone = 0, desktop = 0;
+    const bool validPhone = automationPort(a, F_AUTO_PORT, phone, err);
+    const bool validDesktop = automationPort(a, F_AUTO_SRV_PORT, desktop, err);
+    if (explicitSave && (!validPhone || !validDesktop)) return false;
+    // A draft in the other row must not block a connection or overwrite saved settings.
+    if (validPhone) {
+        a.ini.set("Automation", "phone_host", wideToUtf8(a.text[F_AUTO_HOST]));
+        a.ini.set("Automation", "phone_port", std::to_string(phone));
+        a.ini.set("Automation", "phone_token", wideToUtf8(a.text[F_AUTO_TOKEN]));
+    }
+    if (validDesktop) {
+        a.ini.set("Automation", "mcp_port", std::to_string(desktop));
+        a.ini.set("Automation", "mcp_token", wideToUtf8(a.text[F_AUTO_SRV_TOKEN]));
+    }
     a.ini.set("Automation", "target_image", wideToUtf8(a.text[F_AUTO_IMAGE]));
     if (!a.ini.save(err)) return false;
     return true;
@@ -1478,11 +1502,11 @@ static void browseTargetImage(App& a) {
 
 static void drawAutomationPage(App& a) {
     using automation::Automation;
-    card(a, scaled(a, 20, 104, 1240, 286), L"连接手机（第一行） · 电脑 AI 服务（第二行，选用）");
+    card(a, scaled(a, 20, 104, 1240, 286), L"第一行连接手机 MCP 网关（通常 8765，非画面端口） · 第二行供电脑 AI 使用");
     lineText(a, a.fSmall.Get(), L"手机 IP", 42, 151, C_TEXT2);
     inputBox(a, scaled(a, 118, 144, 210, 30), F_AUTO_HOST, L"手机 IP");
-    lineText(a, a.fSmall.Get(), L"端口", 342, 151, C_TEXT2);
-    inputBox(a, scaled(a, 386, 144, 76, 30), F_AUTO_PORT, L"端口");
+    lineText(a, a.fSmall.Get(), L"网关", 342, 151, C_TEXT2);
+    inputBox(a, scaled(a, 386, 144, 76, 30), F_AUTO_PORT, L"8765");
     lineText(a, a.fSmall.Get(), L"令牌", 478, 151, C_TEXT2);
     inputBox(a, scaled(a, 530, 144, 244, 30), F_AUTO_TOKEN, L"Token");
     button(a, scaled(a, 788, 144, 120, 30), L"连接手机", CMD_AUTO_CONNECT, C_PRIMARY);
@@ -2143,14 +2167,19 @@ static void handleCommand(App& a, int id) {
     case CMD_TAB_DIAG: a.tab = 1; refreshSelectedDiagnostics(a); break;
     case CMD_TAB_SET: a.tab = 2; break;
     case CMD_TAB_AUTO: a.tab = 4; break;
+    case CMD_JPEG_RESTART:
+    case CMD_DXJP_SIZE:
     case CMD_JPEG_DETAIL:
     case CMD_GPU_BOOST:
     case CMD_GPU_FLUSH: {
         if(a.engine.running() || (a.jobs && a.jobs->active()))break;
         auto updated=a.ini;
-        const char* option=id==CMD_JPEG_DETAIL?"jpeg_detail":
+        const char* option=id==CMD_JPEG_RESTART?"jpeg_restart":
+                           id==CMD_JPEG_DETAIL?"jpeg_detail":
                            id==CMD_GPU_BOOST?"gpu_boost":"gpu_flush";
-        updated.set("Sender",option,a.ini.get("Sender",option,"0")=="1"?"0":"1");
+        if(id==CMD_DXJP_SIZE)
+            updated.set("Sender","dxjp_payload",a.ini.get("Sender","dxjp_payload","1200")=="1400"?"1200":"1400");
+        else updated.set("Sender",option,a.ini.get("Sender",option,"0")=="1"?"0":"1");
         AppError err;
         if(updated.save(err))a.ini=std::move(updated);
         else showError(a,err);
@@ -2171,22 +2200,29 @@ static void handleCommand(App& a, int id) {
     }
     case CMD_AUTO_SAVE: {
         AppError err;
-        if (!saveAutomationSettings(a, err)) showError(a, err);
+        if (!saveAutomationSettings(a, err, true)) showError(a, err);
         else setNotice(a, L"自动化设置已保存");
         break;
     }
     case CMD_AUTO_CONNECT: {
         AppError err;
-        if (!saveAutomationSettings(a, err)) { showError(a, err); break; }
-        int port = 8765;
-        parseInt(wideToUtf8(a.text[F_AUTO_PORT]), 1, 65535, port);
+        int port = 0;
+        if (!isValidIpv4(wideToUtf8(a.text[F_AUTO_HOST]))) {
+            err.what = L"请填写手机的本机 IPv4";
+            err.why = L"需要四段数字组成的地址。";
+            err.next = L"在手机「推理」页选择与电脑同一网络的地址。只填一个地址，不要带端口。";
+            showError(a, err); break;
+        }
+        if (!automationPort(a, F_AUTO_PORT, port, err) || !saveAutomationSettings(a, err)) {
+            showError(a, err); break;
+        }
         std::string error;
         if (!a.automation.connectPhone(wideToUtf8(a.text[F_AUTO_HOST]), port,
                                        wideToUtf8(a.text[F_AUTO_TOKEN]), &error)) {
             AppError e;
             e.what = L"手机 MCP 连接失败";
             e.why = utf8ToWide(error);
-            e.next = L"确认手机与电脑同一网段，手机 MCP 已启动并允许本机访问。";
+            e.next = L"在手机「鼠标 → 模型与配置 → MCP 网关」核对端口和令牌。保持手机前台，确认网络互通。";
             showError(a, e);
         } else {
             setNotice(a, L"手机已连接");
@@ -2196,9 +2232,10 @@ static void handleCommand(App& a, int id) {
     case CMD_AUTO_DISCONNECT: a.automation.disconnectPhone(); break;
     case CMD_AUTO_SERVER_START: {
         AppError err;
-        if (!saveAutomationSettings(a, err)) { showError(a, err); break; }
-        int port = 8791;
-        parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]), 1, 65535, port);
+        int port = 0;
+        if (!automationPort(a, F_AUTO_SRV_PORT, port, err) || !saveAutomationSettings(a, err)) {
+            showError(a, err); break;
+        }
         std::string error;
         if (!a.automation.startServer(port, wideToUtf8(a.text[F_AUTO_SRV_TOKEN]), &error)) {
             AppError e;
@@ -2641,10 +2678,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             syncTextFromConfig(a);
         }
         {
-            int mcpPort = 8791;
-            parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]), 1, 65535, mcpPort);
+            int mcpPort = 0;
             std::string mcpError;
-            if (!a.automation.startServer(mcpPort, wideToUtf8(a.text[F_AUTO_SRV_TOKEN]), &mcpError))
+            if (!parseInt(wideToUtf8(a.text[F_AUTO_SRV_PORT]), 1, 65535, mcpPort))
+                guiLog(L"电脑 MCP 端口无效，服务未启动。请在自动化页修正后点「启动服务」。");
+            else if (!a.automation.startServer(mcpPort, wideToUtf8(a.text[F_AUTO_SRV_TOKEN]), &mcpError))
                 guiLog(L"自动化 MCP 服务未启动：" + utf8ToWide(mcpError));
         }
         refreshDiagnostics(a.diags, a.cfg, a.ini);

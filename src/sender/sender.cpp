@@ -172,7 +172,8 @@ struct Config {
     bool udpDxjp = false;
     bool jpegDetail = false;
     unsigned dxjpPayload=1200;
-    bool gpuFlush=false, gpuBoost=false, captureTrace=false, fastWake=false, verifyInput=false;
+    bool jpegRestart=false;
+    bool gpuFlush=false, gpuBoost=false, captureTrace=false, fingerprint=false, fastWake=false, verifyInput=false;
     bool ndi = false;
     std::string ndiName = "LanStream";
     bool isUdp() const { return protocol == ether_stream::kProtocolUdp; }
@@ -320,10 +321,12 @@ Config loadConfig() {
     c.udpDxjp = getInt({L"udp_dxjp"}, 0) == 1;
     c.fastWake = getInt({L"fast_wake"}, GetEnvironmentVariableW(L"ETHER_FAST_WAKE",nullptr,0)?1:0)==1;
     c.captureTrace = getInt({L"capture_trace"},0)==1;
+    c.fingerprint = c.captureTrace && getInt({L"trace_fingerprint"},0)==1;
     c.verifyInput = c.captureTrace && getInt({L"verify_input"},0)==1;
     c.gpuBoost = getInt({L"gpu_boost"},0)==1;
     c.gpuFlush = getInt({L"gpu_flush"},GetEnvironmentVariableW(L"ETHER_GPU_FLUSH",nullptr,0) ? 1 : 0)!=0;
     c.jpegDetail = getInt({L"jpeg_detail"},0)==1;
+    c.jpegRestart = getInt({L"jpeg_restart"},0)==1;
     c.dxjpPayload = getInt({L"dxjp_payload"},1200)==1400?1400u:1200u;
     c.ndi = getInt({L"ndi"}, 0) == 1;
     const int trialId = getInt({L"ndi_trial_id"}, 0);
@@ -625,6 +628,9 @@ public:
     JpegCompressor(const JpegCompressor&) = delete;
     JpegCompressor& operator=(const JpegCompressor&) = delete;
 
+    bool setRestartRows(int rows) {
+        return tj3Set(handle_,TJPARAM_RESTARTROWS,rows)==0;
+    }
     int compress(const unsigned char* src, int w, int pitch, int h,
                  int quality, int sampling, unsigned long& outSize) {
         // The capacity belongs to this allocation. Never infer it from the last
@@ -806,11 +812,14 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
     constexpr size_t kDxjpHeader = 48;
     const bool scatter = !GetEnvironmentVariableW(L"ETHER_COPY_PACKETS",nullptr,0);
     const size_t kDxjpPayload = app.cfg.dxjpPayload;
+    // An independent entropy interval starts on the middle MCU row. Both
+    // supported chroma modes have 16-pixel MCU height. No DXJP header change.
+    int lastRestartRows=0;
     constexpr size_t kObsPacket = 1024;
     std::array<unsigned char, kDxjpHeader + 1400> phonePacket{};
     uint32_t dxjpSequence = 1;
     // Diagnostic only. Hash the captured BGR samples, never the alpha or row padding.
-    const bool sampleInput = g_dxjpTiming && GetEnvironmentVariableW(L"ETHER_FRAME_CHECK", nullptr, 0);
+    const bool sampleInput = g_dxjpTiming && (app.cfg.fingerprint || GetEnvironmentVariableW(L"ETHER_FRAME_CHECK", nullptr, 0));
     uint32_t inputHash=0;
     std::vector<uint8_t> previousInput;
     int previousWidth=0,previousHeight=0;
@@ -866,22 +875,25 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                 std::fprintf(g_dxjpTiming,"input,%u,%llu\n",dxjpSequence,++revision);
             }
         }
-        if (app.cfg.ndi) {
-            if (sampleInput && !app.cfg.verifyInput) {
-                uint32_t hash=2166136261u;
-                for(int row=0;row<task.h;row+=2){
-                    const auto* src=task.bgra.data()+static_cast<size_t>(row)*task.pitch;
-                    for(int x=0;x<task.w;x+=2){
-                        uint32_t bgra=0;
-                        std::memcpy(&bgra,src+4*x,4);
-                        hash=(hash^(bgra&0xffffffu))*16777619u;
-                    }
-                }
-                if(dxjpSequence==1 || hash!=inputHash){
-                    std::fprintf(g_dxjpTiming,"input,%u,%u\n",dxjpSequence,hash);
-                    inputHash=hash;
+        // Fingerprinting reads the retained BGRA surface. Keep it after send so
+        // timing diagnostics never delay delivery of the measured frame.
+        const auto traceInput = [&](uint32_t sequence) {
+            if (!sampleInput || app.cfg.verifyInput) return;
+            uint32_t hash=2166136261u;
+            for(int row=0;row<task.h;row+=2){
+                const auto* src=task.bgra.data()+static_cast<size_t>(row)*task.pitch;
+                for(int x=0;x<task.w;x+=2){
+                    uint32_t bgra=0;
+                    std::memcpy(&bgra,src+4*x,4);
+                    hash=(hash^(bgra&0xffffffu))*16777619u;
                 }
             }
+            if(sequence==1 || hash!=inputHash){
+                std::fprintf(g_dxjpTiming,"input,%u,%u\n",sequence,hash);
+                inputHash=hash;
+            }
+        };
+        if (app.cfg.ndi) {
             const uint64_t sendStart = steadyUs();
             app.ndi.send(task.bgra.data(), task.w, task.h, task.pitch,
                          app.cfg.fps > 0 ? app.cfg.fps : 60,
@@ -889,6 +901,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
             const auto sentUs = steadyUs();
             addStat(app.sendStat, sentUs - sendStart);
             if (g_dxjpTiming) {
+                traceInput(dxjpSequence);
                 std::fprintf(g_dxjpTiming, "%u,%llu,%llu,%llu,1,%llu,%u,%llu,%llu,%llu,%llu", dxjpSequence,
                     static_cast<unsigned long long>(task.captureUs),
                     static_cast<unsigned long long>(sendStart), static_cast<unsigned long long>(sentUs),
@@ -906,6 +919,13 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
             continue;
         }
         unsigned long jpegSize = 0;
+        if (dxjp && app.cfg.jpegRestart) {
+            const int rows=task.h>=192 ? (task.h+31)/32 : 0;
+            if (rows!=lastRestartRows) {
+                if (!jpeg.setRestartRows(rows)) throw FatalError("JPEG restart interval unavailable");
+                lastRestartRows=rows;
+            }
+        }
         int quality = app.cfg.quality;
         int rc = jpeg.compress(task.bgra.data(), task.w, task.pitch, task.h,
                                quality, sampling, jpegSize);
@@ -958,6 +978,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                 std::memcpy(phonePacket.data() + at, &value, sizeof(value));
             };
             const auto wireSequence = dxjpSequence;
+            uint64_t firstReturnUs = 0;
             if (dxjp) {
                 std::memcpy(phonePacket.data(), "DXJP", 4);
                 phonePacket[5] = 1;
@@ -969,12 +990,13 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
             }
             size_t offset = 0;
             size_t sentBytes = 0;
+            uint32_t partIndex = 0;
             while (offset < jpegSize) {
                 const size_t bytes = std::min(chunkSize, jpegSize - offset);
                 const unsigned char* data = jpeg.outBuf() + offset;
                 size_t packetSize = bytes;
                 if (dxjp) {
-                    put32(12, static_cast<uint32_t>(offset / chunkSize));
+                    put32(12, partIndex++);
                     put32(24, static_cast<uint32_t>(offset));
                     put32(28, static_cast<uint32_t>(bytes));
                     if (!scatter) {
@@ -992,6 +1014,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                 if (!app.udp.sendTo(app.cfg.targetIp, app.cfg.port, data,
                                     packetSize, app.sendFailRate,
                                     dxjp && scatter ? phonePacket.data() : nullptr, kDxjpHeader)) break;
+                if (!offset && dxjp && app.cfg.captureTrace) firstReturnUs = steadyUs();
                 offset += bytes;
                 sentBytes += packetSize;
             }
@@ -1001,6 +1024,7 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
             const uint64_t sentUs = steadyUs();
             addStat(app.sendStat, sentUs - sendT0);
             if (dxjp && g_dxjpTiming) {
+                traceInput(wireSequence);
                 std::fprintf(g_dxjpTiming, "%u,%llu,%llu,%llu,%d,%llu,%u,%llu,%llu,%llu,%llu", wireSequence,
                     static_cast<unsigned long long>(task.captureUs),
                     static_cast<unsigned long long>(sendT0), static_cast<unsigned long long>(sentUs), int(ok),
@@ -1010,6 +1034,9 @@ void encodeLoop(App& app, JpegCompressor& jpeg) {
                 if(app.cfg.captureTrace)
                     std::fprintf(g_dxjpTiming,",%llu,%llu,%llu,%llu,%llu",task.copiedUs,task.flushedUs,
                                  task.mapStartUs,task.unmappedUs,task.readCycles);
+                if (app.cfg.captureTrace)
+                    std::fprintf(g_dxjpTiming,",%llu,%zu,%zu",firstReturnUs,
+                                 static_cast<size_t>(jpegSize),static_cast<size_t>(partIndex));
                 std::fputc('\n',g_dxjpTiming);
                 // A diagnostic child may be stopped immediately by its GUI parent.
                 if ((wireSequence & 15u) == 0) std::fflush(g_dxjpTiming);

@@ -330,7 +330,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             const auto writeConfig=[&](){
                 std::ofstream cfg(path);
                 int payload=ini.get("Sender","dxjp_payload","1200")=="1400"?1400:1200;
-                cfg<<"[Sender]\njpeg_detail="<<int(jpegDetail)<<"\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<payload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
+                cfg<<"[Sender]\njpeg_restart="<<int(ini.get("Sender","jpeg_restart","0")=="1")<<"\njpeg_detail="<<int(jpegDetail)<<"\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<payload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
                    <<fps<<"\ntarget_ip="<<host<<"\nport="<<port<<"\n";
                 // Match this run only. A finder can still list a previous sender on a stale port.
                 const int trialId=static_cast<int>(GetTickCount64()%2000000000ULL)+1;
@@ -820,7 +820,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             recommendation["report"]=report;
             recommendation["storedOnPhone"]=stored;
             record("recommendation",recommendation);
-            notice(stored?L"建议已保存到手机「模型与配置 → MCP 网关 → 调参结果」，尚未应用":L"手机未确认保存，建议已保留在电脑报告");
+            notice(stored?L"建议已保存到手机「鼠标 → 模型与配置 → MCP 网关 → 调参结果」，尚未应用":L"手机未确认保存，建议已保留在电脑报告");
         }
         record(passed?"completed":"failed_checks");
         notice((passed?L"采集完成 ":L"存在异常 ")+folder.wstring());

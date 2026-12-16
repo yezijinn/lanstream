@@ -12,7 +12,7 @@ inline long long captureClockUs(){
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// CSV v2. Only completed frames captured inside the throughput interval.
+// CSV v2 (16 fields) or DXJP v3 (19 fields). Only completed frames captured inside the throughput interval.
 // The sender may be terminated with an unflushed tail. Report coverage.
 inline json::Value captureReport(const std::filesystem::path& path, long long begin, long long end, bool verifyInput){
     std::ifstream file(path);
@@ -22,19 +22,25 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
     long long previous=0,gap=0,peak=-1,first=0,last=0;
     long long priorCapture=0, priorTail=0, maxAcquireGap=0, maxAcquireSeq=0, sent=0;
     int bad=0, revisions=0, transitions=0, previousRevision=0;
-    std::vector<long long> samples;
+    std::vector<long long> samples, firstCalls;
     while(std::getline(file,line)){
         if(line.rfind("input,",0)==0){++revisions;continue;}
-        long long x[16]{};
+        long long x[19]{};
         const char* cur=line.data();
         const char* stop=cur+line.size();
-        bool valid=true;
-        for(int i=0;i<16;++i){
-            auto r=std::from_chars(cur,stop,x[i]);
-            if(r.ec!=std::errc() || x[i]<0 ||
-               (i==15 ? r.ptr!=stop : r.ptr==stop || *r.ptr!=',')){valid=false;break;}
-            if(i<15)cur=r.ptr+1;
+        int fields=0;
+        bool valid=false;
+        while(fields<19){
+            auto r=std::from_chars(cur,stop,x[fields]);
+            if(r.ec!=std::errc() || x[fields]<0)break;
+            ++fields;
+            if(r.ptr==stop){valid=fields==16 || fields==19;break;}
+            if(*r.ptr!=',')break;
+            cur=r.ptr+1;
         }
+        // First send can fail before a return timestamp is available.
+        if(fields==19 && (x[17]==0 || x[18]==0 ||
+           ((x[4] || x[16]) && (x[16]<x[2] || x[16]>x[3]))))valid=false;
         if(!valid || !(x[1]<=x[8] && x[8]<=x[11] && x[11]<=x[12] && x[12]<=x[13] &&
              x[13]<=x[9] && x[9]<=x[14] && x[14]<=x[7] && x[7]<=x[10] &&
              x[10]<=x[2] && x[2]<=x[3])){++bad;continue;}
@@ -51,6 +57,7 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
         last=x[1];
         if(x[4]){
             ++sent;
+            if(fields==19)firstCalls.push_back(x[16]-x[2]);
             if (previous && x[3]-previous>gap) {
                 gap=x[3]-previous;
                 out["gapEndSeq"]=x[0];
@@ -93,6 +100,11 @@ inline json::Value captureReport(const std::filesystem::path& path, long long be
     out["samples"]=static_cast<int>(samples.size());
     out["spanUs"]=last-first;
     out["valid"]=bad==0 && end>begin && last-first>=(end-begin)*95/100;
+    if(!firstCalls.empty()){
+        std::sort(firstCalls.begin(),firstCalls.end());
+        out["firstSendP95Us"]=firstCalls[(firstCalls.size()*95-1)/100];
+        out["firstSendSamples"]=static_cast<long long>(firstCalls.size());
+    }
     if(!samples.empty()){
         std::sort(samples.begin(),samples.end());
         out["readbackP95Us"]=samples[(samples.size()*95-1)/100];
