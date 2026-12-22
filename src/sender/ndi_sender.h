@@ -65,9 +65,10 @@ public:
         return sender_ ? nullptr : "无法创建 NDI 画面源。请检查 Runtime 和系统资源。";
     }
 
-    void send(const uint8_t* data, int width, int height, int pitch, int fps, int64_t tc) const {
+    void send(const uint8_t* data, int width, int height, int pitch, int fps, int64_t tc, bool packed) const {
         constexpr int bgrx = 'B' | ('G' << 8) | ('R' << 16) | ('X' << 24);
-        const VideoFrame frame{width, height, bgrx, fps, 1, static_cast<float>(width) / height,
+        constexpr int uyvy = 'U' | ('Y' << 8) | ('V' << 16) | ('Y' << 24);
+        const VideoFrame frame{width, height, packed ? uyvy : bgrx, fps, 1, static_cast<float>(width) / height,
                                1, tc, data, pitch, nullptr, 0};
         send_(sender_, &frame);
     }

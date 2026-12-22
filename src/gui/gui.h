@@ -13,6 +13,7 @@
 #include <commctrl.h>
 
 #include "../common/protocol.h"
+#include "../common/capture_counters.h"
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdint>
@@ -142,6 +143,7 @@ public:
     void clearLog();
     const std::vector<std::wstring>& logLines() const { return lines_; }
     double fps() const { return fps_; }
+    const ether_stream::CaptureCounters& captureCounters() const { return captureCounters_; }
     bool lowFps() const { return lowFps_; }
     unsigned long long runSeconds() const;
     std::wstring logPath() const;
@@ -157,6 +159,7 @@ private:
     std::vector<std::wstring> lines_;
     double fps_ = -1.0;
     bool lowFps_ = false;
+    ether_stream::CaptureCounters captureCounters_{};
     std::wstring logPath_;
     long long logReadSize_ = -1;
 };

@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <wrl/client.h>
 
 // Optional per-device request. ABI: NVIDIA/nvapi nvapi_interface.h and
 // NV_SET_SLEEP_MODE_PARAMS_V1 (MIT, see docs/NVAPI-License.md).
@@ -17,20 +18,22 @@ class CaptureBoost {
     using Api = int (__cdecl*)();
     using Lookup = void* (__cdecl*)(uint32_t);
     HMODULE dll=nullptr;
-    IUnknown* device=nullptr;
+    Microsoft::WRL::ComPtr<IUnknown> device;
+    bool enabled=false;
     Api unload=nullptr;
     SetMode mode=nullptr;
     int request(bool active) {
         Settings p{};
         p.version=0x10000U | sizeof(Settings);
         p.boost=static_cast<uint8_t>(active);
-        return mode(device,&p);
+        return mode(device.Get(),&p);
     }
 public:
     CaptureBoost()=default;
     CaptureBoost(const CaptureBoost&)=delete;
     CaptureBoost& operator=(const CaptureBoost&)=delete;
     int start(IUnknown* d) {
+        if(!d || dll) return -1005;
         dll=LoadLibraryExW(L"nvapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         if(!dll)return -1001;
         auto lookup=reinterpret_cast<Lookup>(GetProcAddress(dll,"nvapi_QueryInterface"));
@@ -43,11 +46,14 @@ public:
         if(!mode)return -1004;
         device=d;
         int status=request(true);
-        if(status)device=nullptr;
+        enabled=status==0;
         return status;
     }
     ~CaptureBoost(){
-        if(device)request(false);
+        if(enabled)request(false);
+        // Device destruction can invoke NVAPI callbacks. Keep both the
+        // initialized API and its backing module alive until after Release.
+        device.Reset();
         if(unload)unload();
         if(dll)FreeLibrary(dll);
     }

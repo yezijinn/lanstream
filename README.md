@@ -1,6 +1,8 @@
 # LanStream · Windows
 
-[更新日志](更新日志.md) · [GitHub 下载](https://github.com/yezijinn/lanstream/releases/tag/20261216) · [Gitee 下载](https://gitee.com/yezijinn/lanstream/releases/tag/20261216)
+[更新日志](更新日志.md) · [GitHub 下载](https://github.com/yezijinn/lanstream/releases/tag/20261222) · [Gitee 下载](https://gitee.com/yezijinn/lanstream/releases/tag/20261222)
+
+专用 UDP 默认用 DXGI 常规。240 Hz 下漏采时，停发后在运行页选择「DXGI 高刷」。如果更在意少漏画面，可试「WGC 少漏图」。[选择方法与三档实测](docs/高刷桌面采集.md)
 
 新版手机端可在专用 UDP 停发后打开「并行解码」。旧 APP 请保持关闭，优先用兼容分片 1200。[使用与真机对照](docs/DXJP-并行解码.md)
 

@@ -31,9 +31,12 @@ struct TuneRun {
     double p95Error = 0;
     double overshoot = 0;
     double effort = 0;
+    double gainX=0, gainY=0;
     double score = 0;
     int samples = 0;
     int probes = 0;
+    int stageCount[8]{};
+    double stageP95[8]{}, worstStage=0;
 };
 
 // Closed-loop parameter search on the real phone model. The target window
@@ -58,7 +61,7 @@ public:
 
 private:
     void run();
-    bool measure(TuneRun& run, int durationMs, std::string* error);
+    bool measure(TuneRun& run, int durationMs, std::string* error, bool mirror=false);
     bool setParams(const TuneParams& params, std::string* error);
     void log(const std::wstring& text);
 
@@ -67,6 +70,9 @@ private:
     Logger logger_;
     std::string pattern_ = "drift";
     int durationMs_ = 2500;
+    std::string expectedKind_;
+    long long stream_=-1, model_=-1;
+    bool abortTrial_=false;
 
     mutable std::mutex mutex_;
     std::atomic<bool> running_{false};
@@ -76,7 +82,8 @@ private:
     std::thread thread_;
     std::string phase_ = "idle";
     std::string error_;
-    TuneRun best_;
+    TuneRun best_, validation_;
+    long long buttonStamp_=-1, trialId_=0;
     std::vector<TuneRun> results_;
     int progress_ = 0;
     int total_ = 0;

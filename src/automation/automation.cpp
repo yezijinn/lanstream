@@ -1,3 +1,4 @@
+#include "target_motion.h"
 #include "automation.h"
 
 #include <algorithm>
@@ -125,11 +126,12 @@ bool Automation::startServer(int port, const std::string& token, std::string* er
         if (serverPort() == port && serverToken()==token) return true;
         stopServer();
     }
+    // The accept thread may serve a tools/call immediately after listen.
+    registerServerTools();
     if (!server_.start(port, token, error)) {
         log(L"[MCP] server start failed: " + wide(error ? *error : std::string("unknown")));
         return false;
     }
-    registerServerTools();
     log(L"[MCP] server started at " + wide(serverUrl()));
     return true;
 }
@@ -434,9 +436,9 @@ void Automation::registerServerTools() {
     }
     {
         json::Value s = schema();
-        property(s, "pattern", "string", "static/jump/drift/run/fly/circle");
-        property(s, "amplitude", "number", "Amplitude in pixels, default 120.");
-        property(s, "speed", "number", "Speed scale, default 0.8.");
+        property(s, "pattern", "string", motionNames);
+        property(s, "amplitude", "number", "Amplitude 0..400 px, default 120 or 44 for mixed.");
+        property(s, "speed", "number", "Cycles per second 0.05..4, default 0.8 or 0.15625 for mixed.");
         specs.push_back(tool("pc_target_motion", "Set target motion pattern.", s));
     }
     specs.push_back(tool("pc_target_close", "Close the target image window.", schema()));
@@ -444,8 +446,8 @@ void Automation::registerServerTools() {
     specs.push_back(tool("pc_calibrate_status", "Read pointer calibration result.", schema()));
     {
         json::Value s = schema();
-        property(s, "pattern", "string", "Tuning motion pattern, default drift.");
-        property(s, "durationMs", "integer", "Sample time per point, default 2500.");
+        property(s, "pattern", "string", motionNames);
+        property(s, "durationMs", "integer", "Sample time per point in ms, 800..15000, mixed minimum 6400.");
         specs.push_back(tool("pc_tune_start", "Scan parameters and score on the real target.", s));
     }
     specs.push_back(tool("pc_tune_stop", "Stop auto tuning.", schema()));
@@ -556,8 +558,16 @@ void Automation::registerServerTools() {
         return value;
     });
     server_.setHandler("pc_target_motion", [this](const json::Value& args) {
-        setMotion(args.at("pattern").asString("drift"), args.at("amplitude").asDouble(120),
-                  args.at("speed").asDouble(0.8));
+        if(busy())return errorObject("automation in progress");
+        if(!validMotion(args.at("pattern").asString(""))) return errorObject("unknown target motion");
+        for(auto key:{"amplitude","speed"}) if(args.contains(key) && !args.at(key).isNumber())return errorObject("numeric motion values required");
+        auto name=args.at("pattern").asString();
+        double amplitude=args.at("amplitude").asDouble(name=="mixed"?44:120);
+        double speed=args.at("speed").asDouble(name=="mixed"?1./6.4:.8);
+        if(!std::isfinite(speed) || !std::isfinite(amplitude) || amplitude<0 || amplitude>400 || speed<.05 || speed>4)
+            return errorObject("amplitude 0..400 and speed 0.05..4 required");
+        if(!scene_.visible())return errorObject("open a target image first");
+        setMotion(name,amplitude,speed);
         json::Value value = json::Value::object();
         value["ok"] = true;
         return value;
@@ -578,6 +588,11 @@ void Automation::registerServerTools() {
     server_.setHandler("pc_calibrate_status", [this](const json::Value&) { return calibration(); });
     server_.setHandler("pc_tune_start", [this](const json::Value& args) {
         std::string error;
+        if(args.contains("pattern") && !args.at("pattern").isString())return errorObject("expected pattern string");
+        if(args.contains("durationMs") && (!args.at("durationMs").isNumber() ||
+             args.at("durationMs").asDouble()<800 || args.at("durationMs").asDouble()>15000 ||
+             std::floor(args.at("durationMs").asDouble())!=args.at("durationMs").asDouble()))
+             return errorObject("durationMs must be an integer in 800..15000");
         if (!startTuning(args.at("pattern").asString("drift"),
                          static_cast<int>(args.at("durationMs").asInt(2500)), &error))
             return errorObject(error);

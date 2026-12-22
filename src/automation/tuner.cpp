@@ -1,3 +1,4 @@
+#include "target_motion.h"
 #include "tuner.h"
 #include "phone_trial.h"
 
@@ -39,6 +40,10 @@ Tuner::~Tuner() { stop(); }
 
 bool Tuner::start(McpClient& phone, TargetScene& scene, const std::string& pattern,
                   int durationMs, Logger logger, std::string* error) {
+    if(!validMotion(pattern)){
+        if(error)*error="unknown target motion";
+        return false;
+    }
     if (running_) {
         if (error) *error = "tuner is already running";
         return false;
@@ -54,10 +59,12 @@ bool Tuner::start(McpClient& phone, TargetScene& scene, const std::string& patte
     {
         std::lock_guard<std::mutex> lock(mutex_);
         results_.clear();
-        best_ = TuneRun{};
+        best_ = TuneRun{}; validation_=TuneRun{};
         applied_ = false;
         storedOnPhone_ = false;
         error_.clear();
+        pattern_ = pattern;
+        durationMs_ = std::clamp(durationMs, pattern=="mixed"?6400:800, 15000);
         phase_ = "starting";
         progress_ = 0;
         total_ = 0;
@@ -65,8 +72,7 @@ bool Tuner::start(McpClient& phone, TargetScene& scene, const std::string& patte
     if(thread_.joinable()) thread_.join();
     phone_ = &phone;
     scene_ = &scene;
-    pattern_ = pattern;
-    durationMs_ = std::clamp(durationMs, 800, 15000);
+
     logger_ = std::move(logger);
     stopping_ = false;
     running_ = true;
@@ -102,8 +108,9 @@ void Tuner::log(const std::wstring& text) {
         if (file) {
             const int need = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
             if (need > 1) {
-                std::string line(static_cast<std::size_t>(need - 1), '\0');
+                std::string line(static_cast<std::size_t>(need), '\0');
                 WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, line.data(), need, nullptr, nullptr);
+                line.pop_back();
                 file << line << "\n";
             }
         }
@@ -113,6 +120,7 @@ void Tuner::log(const std::wstring& text) {
 
 bool Tuner::setParams(const TuneParams& params, std::string* error) {
     auto set = [&](const char* key, double value) {
+        if(stopping_ || !scene_->visible()){*error="stopped";return false;}
         json::Value args = json::Value::object();
         args["key"] = key;
         args["value"] = value;
@@ -129,15 +137,49 @@ bool Tuner::setParams(const TuneParams& params, std::string* error) {
            set("ki", params.ki) && set("kd", params.kd);
 }
 
-bool Tuner::measure(TuneRun& run, int durationMs, std::string* error) {
+bool Tuner::measure(TuneRun& run, int durationMs, std::string* error, bool mirror) {
+    if(stopping_ || !scene_->visible()){*error="stopped";return false;}
+    scene_->setMotion("static",0,1);
     scene_->resetCamera();
-    Sleep(250);
+    for(int i=0;i<25;++i){
+        if(stopping_ || !scene_->visible()){*error="stopped";return false;}
+        Sleep(10);
+    }
+    long long lastSequence=-1;
+    ULONGLONG previousProbe=0;
     auto fresh=[&](){
         if(stopping_ || !scene_->visible()){*error="stopped";return false;}
-        auto snapshot=phone_->callJson("stream_snapshot",json::Value::object(),error);
-        if(!error->empty())return false;
+        auto snapshot=phone_->callJson("stream_snapshot",PhoneTrial::arg("trialId",trialId_),error);
+        if(!error->empty()){abortTrial_=true;return false;}
         auto age=snapshot.at("frameDetectionAgeMs").asInt(-1);
         ++run.probes;
+        const auto stream=snapshot.at("detectionStream").asInt(-1);
+        const auto model=snapshot.at("detectionModel").asInt(-1);
+        const auto sequence=snapshot.at("frameSequence").asInt(-1);
+        if(snapshot.at("buttonStamp").asInt(-1)!=buttonStamp_){
+            abortTrial_=true;
+            *error="physical button changed or mouse reconnected";
+            return false;
+        }
+        if(!snapshot.at("trialRenewed").asBool()){
+            abortTrial_=true;
+            *error="trial expired, output stopped";
+            return false;
+        }
+        if(!snapshot.at("mouseOnline").asBool() || !snapshot.at("mouseOutput").asBool()
+           || snapshot.at("mouseKind").asString()!=expectedKind_ || snapshot.at("mouseButtons").asInt(-1)!=0){
+            abortTrial_=true;
+            *error="mouse offline, output inactive, device changed or physical button held";
+            return false;
+        }
+        if(stream<0 || model<0 || !snapshot.at("frameSequence").isNumber() ||
+           (run.probes>1 && sequence==lastSequence && GetTickCount64()-previousProbe>=100) ||
+           (stream_>=0 && (stream!=stream_ || model!=model_))){
+            abortTrial_=true;
+            *error="frozen detection or model/stream changed";
+            return false;
+        }
+        stream_=stream;model_=model;lastSequence=sequence;previousProbe=GetTickCount64();
         if(!snapshot.at("receiving").asBool() || snapshot.at("inference").asString()!="READY" ||
            snapshot.at("frameDetectionCount").asInt()<=0 || age<0 || age>250){
             *error="no fresh detection";return false;
@@ -145,26 +187,42 @@ bool Tuner::measure(TuneRun& run, int durationMs, std::string* error) {
         return true;
     };
     if(!fresh())return false;
+    const bool mixed=pattern_=="mixed";
+    const POINT origin=scene_->worldCenter();
+    double baseX=0,baseY=0,sseX=0,sseY=0;
+    scene_->setMotion(mirror ? "mixedMirror" : pattern_,44,mixed ? 1000.0/durationMs : .75);
+    std::vector<double> perStage[8];
     const ULONGLONG started = GetTickCount64();
     auto nextProbe=started+400;
     std::vector<double> errors;
     double previousX = 0, previousY = 0;
     bool havePrevious = false;
-    double effort = 0, previousDx = 0;
+    double effort = 0, previousDx = 0, previousDy = 0;
     while (GetTickCount64() - started < static_cast<ULONGLONG>(durationMs)) {
         if (stopping_ || !scene_->visible()) { *error = "stopped"; return false; }
-        POINT cursor{};
-        if(!GetCursorPos(&cursor)){*error="cursor unavailable";return false;}
         if(GetTickCount64()>=nextProbe){
             if(!fresh())return false;
+            if(GetTickCount64()-started >= static_cast<ULONGLONG>(durationMs))break;
             nextProbe=GetTickCount64()+400;
         }
-        const POINT world = scene_->worldCenter();
+        POINT cursor{};
+        if(!GetCursorPos(&cursor)){*error="cursor unavailable";abortTrial_=true;return false;}
+        POINT world{},screen{}; int elapsed=-1,stage=-1;
+        scene_->sampleMotion(world,screen,elapsed,&stage);
+        if(elapsed<0){Sleep(2);continue;}
+        if(mixed && (stage<0 || stage>7)){*error="motion interrupted";return false;}
         const double dx = static_cast<double>(world.x - cursor.x);
         const double dy = static_cast<double>(world.y - cursor.y);
+        if(mixed){
+            const double x=double(world.x)-origin.x, y=double(world.y)-origin.y;
+            baseX+=x*x; baseY+=y*y;
+            sseX+=dx*dx; sseY+=dy*dy;
+        }
         if(havePrevious && previousDx*dx<0) run.overshoot=std::max(run.overshoot,std::abs(dx));
-        previousDx=dx;
+        if(havePrevious && previousDy*dy<0) run.overshoot=std::max(run.overshoot,std::abs(dy));
+        previousDx=dx; previousDy=dy;
         errors.push_back(std::hypot(dx, dy));
+        if(mixed)perStage[stage].push_back(errors.back());
         if (havePrevious) effort += std::hypot(cursor.x - previousX, cursor.y - previousY);
         previousX = cursor.x;
         previousY = cursor.y;
@@ -176,6 +234,22 @@ bool Tuner::measure(TuneRun& run, int durationMs, std::string* error) {
         *error = "insufficient cursor samples";
         return false;
     }
+    if(mixed && effort<1.){*error="no cursor feedback";abortTrial_=true;return false;}
+    if(mixed)for(int k=0;k<8;++k){
+        auto& v=perStage[k];
+        run.stageCount[k]=static_cast<int>(v.size());
+        if(v.size()<static_cast<size_t>(durationMs/320)){
+            *error=std::string("insufficient samples: ")+std::string(stages[k]);
+            return false;
+        }
+        std::sort(v.begin(),v.end());
+        run.stageP95[k]=v[v.size()-1-v.size()/20];
+        run.worstStage=std::max(run.worstStage,run.stageP95[k]);
+    }
+    if(mixed){
+        run.gainX=baseX>0 ? 1.-sseX/baseX : 0.;
+        run.gainY=baseY>0 ? 1.-sseY/baseY : 0.;
+    }
     std::sort(errors.begin(), errors.end());
     double sum = 0;
     for (double value : errors) sum += value;
@@ -183,7 +257,11 @@ bool Tuner::measure(TuneRun& run, int durationMs, std::string* error) {
     run.p95Error = errors[static_cast<std::size_t>(std::ceil(errors.size() * 0.95))-1];
     run.samples = static_cast<int>(errors.size());
     run.effort = effort / std::max(1, run.samples);
-    run.score = run.meanError + 0.3 * run.p95Error + 0.15 * run.overshoot + 0.02 * run.effort;
+    run.score = 0.2 * run.worstStage + run.meanError + 0.3 * run.p95Error + 0.15 * run.overshoot + 0.02 * run.effort;
+    if(mixed && expectedKind_=="kmbox"){
+        // Prioritize fast lateral and airborne motion without sacrificing hold stability.
+        run.score+=.12*(run.stageP95[4]+run.stageP95[5]+run.stageP95[6])+.25*run.stageP95[0];
+    }
     return true;
 }
 
@@ -191,6 +269,7 @@ void Tuner::run() {
     log(L"[调参] 线程启动");
     std::string error;
     PhoneTrial trial(*phone_);
+    trial.verifySettings=true;
     auto state=trial.call("app_status");
     if(state.at("followAxis").asInt()!=0)
         throw std::runtime_error("请先在手机「鼠标 → 瞄准设置 → 跟随方向」选择双轴，再试调");
@@ -201,79 +280,103 @@ void Tuner::run() {
     trial.set("key",0); trial.set("category",-1); trial.set("automaticAim",true);
     trial.set("profiles","[]");
     trial.set("lead",false);trial.set("recoil",false);
-    auto kind=trial.call("mouse_status").at("kind").asString();
+    auto mouse=trial.call("mouse_status");
+    if(mouse.at("buttons").asInt(-1)!=0)throw std::runtime_error("physical button held");
+    buttonStamp_=mouse.at("buttonStamp").asInt(-1);
+    if(mouse.at("trialLeaseMs").asInt()!=1000)throw std::runtime_error("update phone for guarded tuning");
+    if(buttonStamp_<0)throw std::runtime_error("phone lacks physical input history");
+    auto kind=mouse.at("kind").asString();
     if(kind!="kmbox" && kind!="makcu")throw std::runtime_error("unknown mouse type");
+    expectedKind_=kind;
+    stream_=model_=-1;
+    abortTrial_=false;
     bool km=kind=="kmbox";
     bool complete=true;
     if(stopping_ || !scene_->visible())throw std::runtime_error("target closed");
-    trial.enable(true);
     std::vector<TuneParams> candidates;
-    for (double sens : {0.1, 0.2, 0.3}) {
-        for (double range : {0.4, 0.7, 1.0}) {
-            for (double output : {8.0, 16.0, 24.0}) {
-                TuneParams params;
-                params.sens = sens;
-                params.range = range;
-                params.outputMax = output;
-                if(km) params.kd=0;
-                candidates.push_back(params);
-            }
+    // Sweep effective gain first. Repeated caps are indistinguishable on low-gain runs.
+    const bool dynamicGrid=km && pattern_=="mixed";
+    if(dynamicGrid){
+        for(double sens:{.15,.3,.45,.6,.8,1.,1.2}){
+            TuneParams p;
+            p.range=.7; p.sens=sens; p.outputMax=16; p.kd=0;
+            candidates.push_back(p);
+        }
+    }else for (double sens : {0.1, 0.2, 0.3}) {
+        for (double output : {8.0, 16.0, 24.0}) {
+            TuneParams p;
+            p.sens=sens; p.range=.7; p.outputMax=output;
+            p.kd=km ? 0. : .012;
+            candidates.push_back(p);
         }
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        total_ = static_cast<int>(candidates.size()) + 2;
-        phase_ = "running";
+        total_=static_cast<int>(candidates.size())+(dynamicGrid?10:8);
+        phase_="running";
     }
 
     TuneRun best;
-    best.score = 1e9;
-    for (std::size_t i = 0; i < candidates.size() && !stopping_; ++i) {
+    auto evaluate=[&](TuneParams p){
+        if(stopping_ || abortTrial_)return;
         TuneRun run;
-        run.params = candidates[i];
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            progress_ = static_cast<int>(i);
-            error_.clear();
-        }
-        log(L"[调参] " + std::to_wstring(i + 1) + L"/" +
-            std::to_wstring(candidates.size()) + L" 灵敏度=" +
-            std::to_wstring(run.params.sens).substr(0, 4) + L" 半径=" +
-            std::to_wstring(run.params.range).substr(0, 4) + L" 上限=" +
-            std::to_wstring(static_cast<int>(run.params.outputMax)));
+        run.params=p;
         error.clear();
-        scene_->setMotion(pattern_, 44, 0.75);
-        log(L"[调参] 设置参数 " + std::to_wstring(i + 1));
-        if (!setParams(run.params, &error) || !measure(run, durationMs_, &error)) {
-            run.error = error;
-            run.ok = false;
-            complete=false;
-        } else {
-            run.ok = true;
+        if(trial.output)trial.enable(false);
+        if(!setParams(p,&error))abortTrial_=true;
+        else if(!stopping_ && scene_->visible()){
+            trialId_=trial.startGuarded(buttonStamp_);
+            run.ok=measure(run,durationMs_,&error);
         }
+        if(!run.ok){
+            run.error=error;
+            complete=false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        results_.push_back(run);
+        progress_=static_cast<int>(results_.size());
+        if(!run.ok)error_=error;
+        if(run.ok && (!best.ok || run.score<best.score)) best=run;
+    };
+    for(auto p:candidates) evaluate(p);
+    // Freeze the center for each pair. Equal scores retain the earlier setting.
+    auto refine=[&](double TuneParams::*field,double a,double b){
+        if(stopping_ || !best.ok)return;
+        auto p=best.params;
+        for(double value:{a,b}){
+            p.*field=value;
+            evaluate(p);
+        }
+    };
+    if(dynamicGrid)refine(&TuneParams::outputMax,8.,24.);
+    refine(&TuneParams::range,.4,1.);
+    refine(&TuneParams::kp,.4,.8);
+    refine(&TuneParams::ki,.005,.01);
+    refine(&TuneParams::kd,km?.006:0.,.024);
+
+    TuneRun validation;
+    if(pattern_=="mixed" && complete && best.ok && !stopping_){
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            results_.push_back(run);
-            if (run.ok && run.score < best.score) best = run;
+            phase_="validating";
+        }
+        validation.params=best.params;
+        error.clear();
+        if(trial.output)trial.enable(false);
+        if(setParams(best.params,&error) && !stopping_ && scene_->visible()){
+            trialId_=trial.startGuarded(buttonStamp_);
+            validation.ok=measure(validation,durationMs_,&error,true);
+        }
+        if(validation.ok && (best.gainX<=0 || best.gainY<=0 ||
+                             validation.gainX<=0 || validation.gainY<=0)){
+            validation.ok=false;
+            error="tracking must improve both axes over stationary cursor in both directions";
+        }
+        if(!validation.ok){
+            validation.error=error;
+            complete=false;
         }
     }
-
-    if (!stopping_ && best.ok) {
-        // One refinement around the best gain.
-        for (double kp : {0.4, 0.8}) {
-            TuneRun run;
-            if(stopping_) break;
-            error.clear();
-            run.params = best.params;
-            run.params.kp = kp;
-            run.ok=setParams(run.params, &error) && measure(run, durationMs_, &error);
-            if(!run.ok){run.error=error;complete=false;}
-            std::lock_guard<std::mutex> lock(mutex_);
-            results_.push_back(run);
-            if(run.ok && run.score < best.score)best=run;
-        }
-    }
-
     if(!trial.restore()) throw std::runtime_error("restore failed, check phone");
     const bool cancelled=stopping_.load();
     bool stored=false;
@@ -291,6 +394,8 @@ void Tuner::run() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         progress_=static_cast<int>(results_.size());
+        validation_=validation;
+        if(!validation.error.empty())error_=validation.error;
         storedOnPhone_=stored;
         best_ = cancelled ? TuneRun{} : best;
         applied_ = false;
@@ -310,11 +415,18 @@ json::Value Tuner::status() const {
     body["running"] = running_.load();
     body["phase"] = phase_;
     body["error"] = error_;
+    body["pattern"]=pattern_; body["durationMs"]=durationMs_;
     body["progress"] = progress_;
     body["total"] = total_;
     body["best"] = paramsJson(best_.params);
     body["overshoot"]=best_.overshoot;
     body["bestScore"] = best_.score;
+    if(pattern_=="mixed"){
+        body["mirrorOk"]=validation_.ok;
+        body["mirrorGainX"]=validation_.gainX;
+        body["mirrorGainY"]=validation_.gainY;
+        body["mirrorSamples"]=validation_.samples;
+    }
     body["bestOk"] = best_.ok;
     body["applied"] = applied_;
     body["storedOnPhone"]=storedOnPhone_;
@@ -328,6 +440,16 @@ json::Value Tuner::status() const {
         item["ok"] = run.ok;
         item["error"] = run.error;
         item["samples"]=run.samples;item["probes"]=run.probes;
+        if(pattern_=="mixed"){
+            auto metrics=json::Value::object();
+            for(int k=0;k<8;++k){
+                auto part=json::Value::object();
+                part["samples"]=run.stageCount[k];part["p95Error"]=run.stageP95[k];
+                metrics[std::string(stages[k])]=part;
+            }
+            item["gainX"]=run.gainX;item["gainY"]=run.gainY;
+            item["scenes"]=metrics;item["worstP95"]=run.worstStage;
+        }
         item["score"] = run.score;
         item["meanError"] = run.meanError;
         item["p95Error"] = run.p95Error;

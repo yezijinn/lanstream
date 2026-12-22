@@ -25,6 +25,9 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
     LARGE_INTEGER hz; QueryPerformanceFrequency(&hz);
     const bool ndi=ini.get("Automation","bench_protocol","udp")=="ndi" && (mode=="throughput" || mode=="modes");
     const bool jpegDetail=!ndi && ini.get("Sender","jpeg_detail","0")=="1";
+    // The trial record and every per-rate sender INI must use the same resolved values.
+    const bool jpegRestart=ini.get("Sender","jpeg_restart","0")=="1";
+    const int dxjpPayload=ini.get("Sender","dxjp_payload","1200")=="1400"?1400:1200;
     const bool gpuBoost=ini.get("Sender","gpu_boost","0")=="1";
     const bool gpuFlush=ini.get("Sender","gpu_flush","0")=="1";
     const int jpegQuality=std::clamp(std::stoi(ini.get("Automation","bench_quality","88")),70,100);
@@ -179,6 +182,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
         }
         meta["captureTrace"]=captureTrace;meta["verifyInput"]=verifyInput;
         if(fastWake!="inherit")meta["fastWake"]=fastWake=="1";
+        if(!ndi && !calibration){meta["jpegRestart"]=jpegRestart;meta["dxjpPayload"]=dxjpPayload;}
         meta["jpegDetail"]=jpegDetail;meta["gpuBoost"]=gpuBoost;meta["gpuFlush"]=gpuFlush;meta["jpegQuality"]=ndi?0:jpegQuality;
         meta["protocol"]=ndi?"ndi":"udp";meta["kind"]=mouse.at("kind");meta["version"]=status.at("version");
         meta["mouse"]=mouse.at("status");meta["mode"]=mode; record("start",meta);
@@ -322,15 +326,14 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             check(rate>=1 && rate<=240,"test FPS outside 1-240");
             checkpoint();
             fps=rate;
-            notice(std::to_wstring(rate)+L" FPS 联调中，按 Esc 中止");
+            notice(std::to_wstring(rate)+L" FPS 联调中，按 F1 中止");
             scene.setMotion("static",0,1);if(needsMouse) scene.resetCamera();
             const auto path=folder/(std::to_wstring(rate)+L".ini");
             long long traceBegin=0,traceEnd=0;
             V verdict=V::object();
             const auto writeConfig=[&](){
                 std::ofstream cfg(path);
-                int payload=ini.get("Sender","dxjp_payload","1200")=="1400"?1400:1200;
-                cfg<<"[Sender]\njpeg_restart="<<int(ini.get("Sender","jpeg_restart","0")=="1")<<"\njpeg_detail="<<int(jpegDetail)<<"\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<payload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
+                cfg<<"[Sender]\njpeg_restart="<<int(jpegRestart)<<"\njpeg_detail="<<int(jpegDetail)<<"\ngpu_boost="<<int(gpuBoost)<<"\ngpu_flush="<<int(gpuFlush)<<"\nndi="<<(ndi?1:0)<<"\ndxjp_payload="<<dxjpPayload<<"\nprotocol=udp\nudp_dxjp=1\nudp_raw=0\ncrop="<<side<<"\nquality="<<jpegQuality<<"\nfps="
                    <<fps<<"\ntarget_ip="<<host<<"\nport="<<port<<"\n";
                 // Match this run only. A finder can still list a previous sender on a stale port.
                 const int trialId=static_cast<int>(GetTickCount64()%2000000000ULL)+1;

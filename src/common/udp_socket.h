@@ -4,6 +4,7 @@
 // 依赖：winsock2/ws2tcpip/errors.h；不加载 Npcap，不需管理员权限。
 // 错误：所有 Winsock 调用失败均输出 WSA 码 + 系统含义 + 对象 + 下一步，热路径 2s 限频。
 #pragma once
+#include <algorithm>
 
 #ifndef ETHER_STREAM_UDP_SOCKET_H
 #define ETHER_STREAM_UDP_SOCKET_H
@@ -101,15 +102,62 @@ public:
         return true;
     }
 
+    // Bind a single unicast destination for the lifetime of this stream.
+    // UDP connect sets the default peer locally. It does not confirm receipt.
+    bool fixPeer(const std::string& ip, uint16_t port) {
+        if (sock_ == INVALID_SOCKET || !port) return false;
+        if (fixedPort_) return port == fixedPort_ && ip == cachedIp_;
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_port = ::htons(port);
+        if (::inet_pton(AF_INET, ip.c_str(), &peer.sin_addr) != 1) return false;
+        const auto address = ::ntohl(peer.sin_addr.s_addr);
+        if (!address || address >= 0xe0000000u) return false;
+        if (::connect(sock_, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0)
+            return false;
+        remote_ = peer;
+        cachedIp_ = ip;
+        fixedPort_ = port;
+        return true;
+    }
+
     bool setSegmentationSize(DWORD size) {
-        return sock_ != INVALID_SOCKET &&
+        if (sock_ == INVALID_SOCKET ||
             ::setsockopt(sock_, IPPROTO_UDP, UDP_SEND_MSG_SIZE,
-                         reinterpret_cast<const char*>(&size), sizeof(size)) == 0;
+                         reinterpret_cast<const char*>(&size), sizeof(size)) != 0)
+            return false;
+        segmentBytes_ = size;
+        return true;
+    }
+
+    // Connected unicast only. The synchronous call borrows the input buffers.
+    // Retry individual packets only when the whole batch was rejected.
+    bool sendVectors(WSABUF* parts, DWORD count, size_t bytes, bool& rejected) noexcept {
+        rejected = false;
+        if (!fixedPort_ || !segmentBytes_ || !parts || count < 4 || count > 16 ||
+            count % 2 || bytes > 65507) return false;
+        size_t remaining = bytes;
+        for (DWORD i = 0; i < count; i += 2) {
+            const size_t expected = (std::min)(remaining, static_cast<size_t>(segmentBytes_));
+            if (!parts[i].buf || !parts[i+1].buf || parts[i].len == 0 ||
+                parts[i].len >= expected || parts[i+1].len != expected - parts[i].len)
+                return false;
+            remaining -= expected;
+        }
+        if (remaining) return false;
+        DWORD sent = 0;
+        if (::WSASend(sock_, parts, count, &sent, 0, nullptr, nullptr) == 0)
+            return static_cast<size_t>(sent) == bytes;
+        const int error = ::WSAGetLastError();
+        rejected = error == WSAEINVAL || error == WSAEOPNOTSUPP || error == WSAEMSGSIZE;
+        return false;
     }
 
     bool sendTo(const std::string& ip, uint16_t port,
                 const unsigned char* data, size_t len,
-                es::err::RateState& rate, unsigned char* header=nullptr, size_t headerBytes=0) {
+                es::err::RateState& rate, unsigned char* header=nullptr, size_t headerBytes=0,
+                bool* rejectedBatch=nullptr) {
+        if (rejectedBatch) *rejectedBatch=false;
         if (sock_ == INVALID_SOCKET || !data || len == 0) return false;
         if (len > 65507u) {
             es::err::logRate(rate,
@@ -119,7 +167,9 @@ public:
             return false;
         }
         // 目标 IP 在分片热路径中固定不变：命中缓存后无需重复 inet_pton。
-        if (ip != cachedIp_ || remote_.sin_addr.S_un.S_addr == 0) {
+        if (fixedPort_) {
+            if (port != fixedPort_ || ip != cachedIp_) return false;
+        } else if (ip != cachedIp_ || remote_.sin_addr.S_un.S_addr == 0) {
             sockaddr_in parsed{};
             parsed.sin_family = AF_INET;
             if (::inet_pton(AF_INET, ip.c_str(), &parsed.sin_addr) != 1) {
@@ -131,20 +181,29 @@ public:
             remote_ = parsed;
             cachedIp_ = ip;
         }
-        remote_.sin_port = ::htons(port);
+        if (!fixedPort_) remote_.sin_port = ::htons(port);
         int rc;
         if (header && headerBytes && headerBytes<len) {
             WSABUF parts[2] = {{static_cast<ULONG>(headerBytes),reinterpret_cast<char*>(header)},
                 {static_cast<ULONG>(len-headerBytes),reinterpret_cast<char*>(const_cast<unsigned char*>(data))}};
             DWORD sent=0;
-            rc=::WSASendTo(sock_,parts,2,&sent,0,reinterpret_cast<const sockaddr*>(&remote_),
-                           sizeof(remote_),nullptr,nullptr)==0 ? static_cast<int>(sent) : SOCKET_ERROR;
+            const int result = fixedPort_ ? ::WSASend(sock_,parts,2,&sent,0,nullptr,nullptr)
+                : ::WSASendTo(sock_,parts,2,&sent,0,reinterpret_cast<const sockaddr*>(&remote_),
+                              sizeof(remote_),nullptr,nullptr);
+            rc = result == 0 ? static_cast<int>(sent) : SOCKET_ERROR;
+        } else if (fixedPort_) {
+            rc=::send(sock_,reinterpret_cast<const char*>(data),static_cast<int>(len),0);
         } else {
             rc=::sendto(sock_,reinterpret_cast<const char*>(data),static_cast<int>(len),0,
                         reinterpret_cast<const sockaddr*>(&remote_),sizeof(remote_));
         }
         if (rc != static_cast<int>(len)) {
             int wsa = WSAGetLastError();
+            if (rc==SOCKET_ERROR && rejectedBatch &&
+                    (wsa==WSAEMSGSIZE || wsa==WSAEINVAL || wsa==WSAEOPNOTSUPP)) {
+                *rejectedBatch=true;
+                return false;
+            }
             es::err::logRate(rate,
                 "[错误] 对象=UDP sendto 目标=%s:%u 长度=%lu WSA错误=%d(0x%08lX) 系统含义=%s。"
                 "下一步：确认对端防火墙放行 UDP/%u、端口未被占用；"
@@ -164,6 +223,8 @@ public:
             ::closesocket(sock_);
             sock_ = INVALID_SOCKET;
         }
+        fixedPort_ = 0;
+        segmentBytes_ = 0;
     }
     ~UdpSender() { close(); }
     UdpSender() = default;
@@ -172,6 +233,8 @@ public:
 
 private:
     SOCKET sock_ = INVALID_SOCKET;
+    uint16_t fixedPort_ = 0;
+    DWORD segmentBytes_ = 0;
     sockaddr_in remote_{};        // 缓存目标地址，避免热路径重复 inet_pton
     std::string cachedIp_;        // 缓存对应的 IP 字符串，变更时重新解析
 };

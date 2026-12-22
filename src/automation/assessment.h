@@ -122,7 +122,7 @@ struct TrialCancelled : std::runtime_error {
 };
 inline void checkTrialStop(const std::atomic<bool>* cancel){
     if(cancel && cancel->load())throw TrialCancelled("requested");
-    if(GetAsyncKeyState(VK_ESCAPE)&0x8000)throw TrialCancelled("escape");
+    if(GetAsyncKeyState(VK_F1)&0x8000)throw TrialCancelled("f1");
 }
 
 template<class Record,class NoticeFn>

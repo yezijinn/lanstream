@@ -25,6 +25,13 @@ try:
     tools=rpc('tools/list')['result']['tools']
     assert len(tools)==len({t['name'] for t in tools})
     print('desktop tools',len(tools))
+    assert {'pc_target_motion','pc_tune_start','pc_tune_status','pc_tune_stop'} <= {t['name'] for t in tools}
+    assert 'mixed' in str(next(t for t in tools if t['name']=='pc_tune_start'))
+    tool('pc_target_motion',{'pattern':'bogus'},True)
+    tool('pc_target_motion',{'pattern':'wall','amplitude':401},True)
+    tool('pc_target_motion',{'pattern':'turn','speed':0},True)
+    tool('pc_tune_start',{'durationMs':100.5},True)
+    assert not tool('pc_tune_status')['running']
     assert tool('pc_phone_connect',{'host':sys.argv[2],'token':os.environ.get('AIM_MCP_TOKEN','')})['tools']>=37
     v=tool('pc_phone_call',{'name':'app_status'})['result']
     print('phone',v['version'],v['foreground'])

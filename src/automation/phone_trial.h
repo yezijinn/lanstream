@@ -2,6 +2,7 @@
 #include "mcp_client.h"
 #include <stdexcept>
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace automation {
@@ -29,10 +30,31 @@ struct PhoneTrial {
         } catch(...) { return false; }
     }
     V read(const std::string& key) { return call("config_get",arg("key",key)).at("value"); }
+    bool verifySettings=false;
+    void write(const V& args) {
+        const auto reply=call("config_set",args);
+        if(!verifySettings)return;
+        const auto& expected=args.at("value");
+        const auto& actual=reply.at("value");
+        if(!expected.isNull() && (expected.isNumber() && actual.isNumber()
+            ? std::abs(expected.asDouble()-actual.asDouble())<=1e-5
+            : expected.dump()==actual.dump()))return;
+        throw std::runtime_error("setting not confirmed: "+args.at("key").asString());
+    }
     void set(const std::string& key,V value) {
         if(!original.count(key)) original[key]=read(key);
         V args=arg("key",key); args["value"]=value;
-        call("config_set",args);
+        write(args);
+    }
+    long long startGuarded(long long stamp) {
+        auto args=arg("enabled",true);
+        args["trialStamp"]=stamp;
+        output=true;
+        auto reply=call("mouse_output",args);
+        auto id=reply.at("trialId").asInt();
+        if(id<=0 || !reply.at("output").asBool())
+            throw std::runtime_error("trial refused, check mouse buttons and connection");
+        return id;
     }
     void enable(bool on) {
         if(on) output=true;
@@ -66,14 +88,16 @@ struct PhoneTrial {
         return status;
     }
     bool restore() noexcept {
-        if(output) try {enable(false);} catch(...) {}
+        if(output) try {enable(false);} catch(...) {
+            if(verifySettings)return false;
+        }
         if(stream) try {call("stream_stop"); stream=false;} catch(...) {}
         if(!display.isNull()) try {call("display_set",display);display=V();} catch(...) {}
         if(stats) try {call("performance_set_enabled",arg("enabled",false));stats=false;} catch(...) {}
         for(auto it=original.begin();it!=original.end();) {
             try {
                 V args=arg("key",it->first); args["value"]=it->second;
-                call("config_set",args);
+                write(args);
                 it=original.erase(it);
             } catch(...) { ++it; }
         }

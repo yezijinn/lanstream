@@ -84,7 +84,7 @@ int wmain(int argc, wchar_t** argv) try {
     while(GetTickCount64()-start<45000) {
         MSG m{};
         while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
-        if(!IsWindowVisible(win)||GetAsyncKeyState(VK_ESCAPE)&0x8000||std::filesystem::exists("stop"))break;
+        if(!IsWindowVisible(win)||GetAsyncKeyState(VK_F1)&0x8000||std::filesystem::exists("stop"))break;
         if(!identified && std::filesystem::exists("identify")) {
             auto s=mouse.sum(0,true);
             if(!s.moves || s.down || s.up || s.otherButtons)break;

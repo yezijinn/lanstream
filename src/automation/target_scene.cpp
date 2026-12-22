@@ -1,3 +1,4 @@
+#include "target_motion.h"
 #include "target_scene.h"
 #include <timeapi.h>
 
@@ -127,12 +128,22 @@ LRESULT CALLBACK TargetScene::windowProc(HWND hwnd, UINT message, WPARAM wParam,
                     // Keep the old frame visible until the next image is copied. Clearing
                     // the crop before BitBlt allowed DXGI to sample a transient black frame.
                     const int x=(client.right-scene->width_)/2+scene->paintOffset_.x;
-                    const int y=(client.bottom-scene->height_)/2+scene->paintOffset_.y;
+                    const int h=scene->height_-scene->paintCut_;
+                    const int y=(client.bottom-h)/2+scene->paintOffset_.y;
+                    if(scene->paintCut_){
+                        StretchBlt(dc,x,y,scene->width_,h,scene->memory_,0,0,scene->width_,scene->height_,SRCCOPY);
+                    } else
                     BitBlt(dc,x,y,scene->width_,scene->height_,scene->memory_,0,0,SRCCOPY);
-                    if(x>0 || y>0 || x+scene->width_<client.right || y+scene->height_<client.bottom){
+                    if(scene->paintWall_){
+                        const int mid=x+scene->width_/2, wall=scene->paintWall_;
+                        RECT cover=wall>0 ? RECT{mid+32-wall,0,client.right,client.bottom}
+                                          : RECT{0,0,mid-32-wall,client.bottom};
+                        FillRect(dc,&cover,static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
+                    }
+                    if(x>0 || y>0 || x+scene->width_<client.right || y+h<client.bottom){
                         const int saved=SaveDC(dc);
                         if(saved){
-                            ExcludeClipRect(dc,x,y,x+scene->width_,y+scene->height_);
+                            ExcludeClipRect(dc,x,y,x+scene->width_,y+h);
                             FillRect(dc,&client,static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
                             RestoreDC(dc,saved);
                         }
@@ -221,7 +232,7 @@ void TargetScene::close() {
 void TargetScene::setMotion(const std::string& pattern, double amplitude, double speed) {
     std::lock_guard<std::mutex> lock(mutex_);
     motionStart_=std::chrono::steady_clock::now();
-    sampleMs_=-1;
+    sampleMs_=-1; stage_=-1;
     pattern_ = pattern;
     amplitude_ = std::clamp(amplitude, 0.0, 400.0);
     speed_ = std::clamp(speed, 0.05, 4.0);
@@ -323,31 +334,13 @@ void TargetScene::run(std::promise<bool>& ready) {
             epoch=started_;
             t = static_cast<double>(GetTickCount64() - started_) / 1000.0;
             pattern = pattern_;
-            if(pattern=="trackStop")t=std::chrono::duration<double>(
+            if(pattern=="trackStop" || pattern=="mixed" || pattern=="mixedMirror")t=std::chrono::duration<double>(
                 std::chrono::steady_clock::now()-motionStart_).count();
             amplitude = amplitude_;
             speed = speed_;
         }
-        if (pattern == "jump") {
-            const double cycle = 1.0 / speed;
-            const double local = std::fmod(t, cycle);
-            offset = local < cycle * 0.5 ? amplitude : -amplitude;
-        } else if(pattern=="trackStop"){
-            offset=t>=3 ? 0 : amplitude*std::sin(6.283185307179586*speed*t);
-        } else if (pattern == "drift") {
-            offset = amplitude * std::sin(6.283185307179586 * speed * t);
-        } else if (pattern == "run") {
-            const double cycle = 1.0 / speed;
-            const double local = std::fmod(t, cycle) / cycle;
-            offset = amplitude * (local < 0.5 ? local * 4 - 1 : 3 - local * 4);
-        } else if (pattern == "fly") {
-            offset = amplitude * (0.6 * std::sin(6.283185307179586 * 0.31 * speed * t) +
-                                  0.4 * std::sin(6.283185307179586 * 0.73 * speed * t + 1.3));
-        } else if (pattern == "circle") {
-            const double angle = 6.283185307179586 * speed * t;
-            offset = amplitude * std::cos(angle);
-        }
-
+        const auto pose=targetPose(pattern,t,amplitude,speed);
+        offset=pose.x;
         POINT cursor{};
         GetCursorPos(&cursor);
         std::unique_lock<std::mutex> guard(mutex_);
@@ -356,9 +349,12 @@ void TargetScene::run(std::promise<bool>& ready) {
         if(feedback_) cursor=feedback_();
         const int dx = static_cast<int>((cursor.x - anchor_.x) * panGain_);
         const int dy = static_cast<int>((cursor.y - anchor_.y) * panGain_);
-        const int sway = pattern == "circle" || pattern == "fly"
-            ? static_cast<int>(amplitude * 0.5 * std::sin(6.283185307179586 * 0.57 * speed * t + 0.9))
-            : 0;
+        const int sway=static_cast<int>(std::lround(pose.y));
+        const int cut=static_cast<int>(std::lround(height_*.20*pose.squat)) & ~1;
+        const int wall=wallPixels(pose.cover,pattern=="mixedMirror");
+        const bool changed=cut!=paintCut_ || wall!=paintWall_;
+        paintCut_=cut; paintWall_=wall;
+        stage_=pose.stage;
         {
             world_.x = base_.x + static_cast<int>(offset);
             world_.y = base_.y + sway;
@@ -382,7 +378,7 @@ void TargetScene::run(std::promise<bool>& ready) {
             }
             // Keep the DXGI heartbeat in the 20 px margin outside the crop.
             constexpr RECT pulse{0,0,1,1};
-            InvalidateRect(window, moved ? nullptr : &pulse, FALSE);
+            InvalidateRect(window, (moved || changed) ? nullptr : &pulse, FALSE);
             if (!moved || fixedViewport_) UpdateWindow(window);
         }
         Sleep(2);

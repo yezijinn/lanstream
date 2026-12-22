@@ -131,7 +131,8 @@ CMD_AUTO_TARGET_OPEN, CMD_AUTO_TARGET_CLOSE,
 CMD_AUTO_MOTION_STATIC, CMD_AUTO_MOTION_JUMP, CMD_AUTO_MOTION_DRIFT,
 CMD_AUTO_MOTION_RUN, CMD_AUTO_MOTION_FLY,
 CMD_AUTO_CALIBRATE, CMD_AUTO_TUNE_START, CMD_AUTO_TUNE_STOP,
-CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL, CMD_DXJP_SIZE, CMD_JPEG_RESTART
+CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL, CMD_DXJP_SIZE, CMD_JPEG_RESTART,
+    CMD_DXJP_DESKTOP, CMD_DXJP_WGC, CMD_DXJP_FINE
 };
 
 static FieldDef g_fields[] = {
@@ -714,6 +715,12 @@ static void drawStatusBar(App& a) {
              C_PRIMARY_TEXT, DWRITE_TEXT_ALIGNMENT_TRAILING, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
+// Explicit INI capture targets keep their own scope and settings.
+static bool customCapture(const IniStore& ini) {
+    return ini.get("Sender","capture_mode","0")!="0" ||
+           !ini.get("Sender","capture_window").empty() || !ini.get("Sender","capture_pid").empty();
+}
+
 static void drawRunPage(App& a) {
     ID2D1RenderTarget* rt = a.rt.Get();
     const auto cfg = selectedConfig(a);
@@ -763,6 +770,22 @@ static void drawRunPage(App& a) {
         line(216, L"连接方式", mode);
         line(240, L"目标", a.text[F_TARGET_IP] + L":" + a.text[F_SENDER_PORT]);
         if (a.phoneMode == PhoneMode::Dxjp) {
+            if (customCapture(a.ini)) {
+                lineText(a,a.fSmall.Get(),L"采集范围由高级配置指定",396,194,C_TEXT2);
+            } else {
+                const bool wgc = a.ini.get("Sender","dxjp_screen_wgc","0")=="1";
+                const bool fine = !wgc && a.ini.get("Sender","dxgi_fine_timer","0")=="1";
+                const bool canChange = !run && !(a.jobs && a.jobs->active());
+                lineText(a,a.fSmall.Get(),L"桌面采集",185,194,C_TEXT2);
+                auto option = [&](int left, const wchar_t* text, int command, bool selected) {
+                    const auto rect=scaled(a,left,191,116,24);
+                    button(a,rect,text,command,selected?C_PRIMARY:C_SURFACE2,canChange,selected,a.fSmall.Get());
+                    selectionOutline(a,rect,selected,C_PRIMARY_TEXT);
+                };
+                option(256,L"DXGI 常规",CMD_DXJP_DESKTOP,!wgc && !fine);
+                option(378,L"DXGI 高刷",CMD_DXJP_FINE,fine);
+                option(500,L"WGC 少漏图",CMD_DXJP_WGC,wgc);
+            }
             const bool detail = a.ini.get("Sender","jpeg_detail","0")=="1";
             const bool large = a.ini.get("Sender","dxjp_payload","1200")=="1400";
             button(a,scaled(a,38,260,138,24),large ? L"标准分片 1400" : L"兼容分片 1200",
@@ -808,9 +831,26 @@ static void drawRunPage(App& a) {
              38, 382, C_PRIMARY_TEXT);
     if (a.engine.lowFps() && a.ndiReceivePanel) {
         lineText(a, a.fSmall.Get(), L"接收帧率偏低。请检查发送端帧率和网络连接。", 38, 410, C_WARNING);
+    } else if (run && !a.ndiReceivePanel &&
+               a.engine.captureCounters().rate.state == ether_stream::CaptureRate::InputLimited) {
+        const auto& rate = a.engine.captureCounters().rate;
+        const auto text = L"每秒约取到 " + std::to_wstring((rate.inputTenths + 5) / 10) +
+            L" 张图。若画面持续在动，" + (rate.tryFps
+                ? L"可试 " + std::to_wstring(rate.tryFps) + L" FPS。"
+                : std::wstring(L"请试低一档帧率。"));
+        lineText(a, a.fSmall.Get(), text, 38, 410, C_WARNING);
+    } else if (run && !a.ndiReceivePanel &&
+               a.engine.captureCounters().rate.state == ether_stream::CaptureRate::OutputLimited) {
+        lineText(a, a.fSmall.Get(), L"取图接近目标，发送偏慢。请检查限帧、编码和发送耗时。", 38, 410, C_WARNING);
+    } else if (!a.ndiReceivePanel && a.cfg.isSender() && a.phoneMode==PhoneMode::Dxjp &&
+               !customCapture(a.ini) && a.ini.get("Sender","dxjp_screen_wgc","0")=="1") {
+        lineText(a,a.fSmall.Get(),L"WGC 可能增加延迟和显卡负担。游戏掉帧时，停发后切回 DXGI。",38,410,C_WARNING);
+    } else if (!a.ndiReceivePanel && a.cfg.isSender() && a.phoneMode==PhoneMode::Dxjp &&
+               !customCapture(a.ini) && a.ini.get("Sender","dxgi_fine_timer","0")=="1") {
+        lineText(a,a.fSmall.Get(),L"屏幕和目标均达 165 Hz 时请求更精细的计时，可能增加系统唤醒。",38,410,C_TEXT2);
     } else if (a.engine.lowFps()) {
         lineText(a, a.fSmall.Get(),
-                 L"FPS 偏低：源端静止。下一步：移动窗口/播放视频后自动恢复。",
+                 L"帧率偏低。请检查画面是否在动，或试用窗口采集。",
                  38, 410, C_WARNING);
     } else if (!a.ndiReceivePanel && a.phoneMode == PhoneMode::Standard) {
         lineText(a, a.fSmall.Get(), L"需要按 MAC 发帧时选 ETHER 网线直连，需 Npcap 和管理员权限。",
@@ -1334,7 +1374,7 @@ struct TutorialTopic {
 static constexpr TutorialTopic kTutorial[] = {
     {L"先从这里开始", L"一台电脑负责发送画面，另一台设备负责接收。用 UDP 时先启动接收端。用 NDI 时电脑先点「开始」，手机再搜索来源，选择 LanStream 并开始接收。\n\n两台电脑互传时，运行页选择「常规」。发给手机时，选择手机 APP 支持的模式。\n\n发给 tflite 手机端，请选「专用 UDP（DXJP）」或 NDI。选择专用 UDP 时自动分包，无需手填分片。"},
     {L"常规", L"适合两台安装 LanStream 的电脑。发送电脑选发送端，另一台选接收端。\n\n在设置中选择相同的连接方式。用 UDP 时，发送端填写接收电脑的 IPv4 地址，两边端口填一样。先启动接收端，再启动发送端。\n\n如果使用 ETHER，请看「ETHER 直连」。"},
-    {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n裁剪宽度必须等于手机模型宽度。比如 320 × 320 模型就填 320。可先用画质 88、60 帧，确认能推理后再提高帧率。"},
+    {L"专用 UDP（DXJP）", L"适合支持「专用 UDP」的手机 APP。让手机和电脑连接同一个路由器，手机打开 APP 的推理页并启动接收。\n\n电脑选择此模式，填写 APP 显示的手机 IPv4 和端口，再设置尺寸、画质和帧率，点击「开始」。\n\n裁剪宽度必须等于手机模型宽度。比如 320 × 320 模型就填 320。可先用画质 88、60 帧，确认能推理后再提高帧率。\n\n默认用 DXGI 常规。持续漏图时先试 DXGI 高刷，仍漏图再试 WGC。高刷可能增加系统唤醒，WGC 可能显示边框、增加延迟或降低游戏帧率。都发屏幕中心，遮住游戏的窗口也会入图。"},
     {L"OBS UDP", L"使用 tflite 时请选「专用 UDP（DXJP）」。以下步骤仅适用于支持 OBS UDP 的接收软件。先在接收软件中选择 OBS UDP 并启动接收。\n\n电脑运行页也选择「OBS UDP」，填写 APP 显示的手机 IPv4 和端口，设置尺寸、画质和帧率，然后点击「开始」。\n\n尺寸按接收软件的要求设置。"},
     {L"ETHER 直连", L"ETHER 适合两台电脑用网线直接连接。两边都要安装 Npcap，并以管理员身份运行程序。\n\n设置里选择各自接网线的网卡；发送端填写接收电脑网卡的 MAC 地址。先启动接收端，再启动发送端。\n\n普通路由器不会转发这种数据。拿不准时，建议先用普通 UDP。"},
     {L"巨型帧", L"巨型帧可以让网线一次传更多数据，但线路上的网卡和交换机都必须支持。普通网络不需要修改。\n\n在两台电脑的设备管理器中打开网卡属性，在「高级」里找到「巨型帧」或 Jumbo Packet，选择约 9 KB。若经过交换机，也要确认它支持并开启。\n\n诊断页确认链路支持后，才将分片改为 8000；不确定或没有画面时，改回 UDP 800。"},
@@ -1559,13 +1599,13 @@ static void drawAutomationPage(App& a) {
     button(a, scaled(a, 146, baseY + 128, 96, 30), L"跳跃", CMD_AUTO_MOTION_JUMP, C_SURFACE2);
     button(a, scaled(a, 250, baseY + 128, 96, 30), L"飘飞", CMD_AUTO_MOTION_FLY, C_SURFACE2);
     button(a, scaled(a, 354, baseY + 128, 96, 30), L"跑动", CMD_AUTO_MOTION_RUN, C_SURFACE2);
-    button(a, scaled(a, 458, baseY + 128, 96, 30), L"环绕", CMD_AUTO_MOTION_DRIFT, C_SURFACE2);
+    button(a, scaled(a, 458, baseY + 128, 96, 30), L"综合", CMD_AUTO_MOTION_DRIFT, C_SURFACE2);
     button(a, scaled(a, 42, baseY + 170, 180, 30), L"校准鼠标盒子", CMD_AUTO_CALIBRATE, C_PRIMARY);
     lineText(a, a.fSmall.Get(), a.automation.calibrating() ? L"校准中…"
              : L"请先在手机关闭输出。校准时保持鼠标静止。", 42, baseY + 212, C_TEXT2);
     button(a,scaled(a,428,baseY+270,152,30),L"设备评估",CMD_ASSESS,C_PRIMARY);
     button(a,scaled(a,42,baseY+270,180,30),L"双帧率试调",CMD_KM_TUNE,C_PRIMARY);
-    lineText(a,a.fSmall.Get(),L"先停推理 · Esc 停止",238,baseY+285,C_TEXT2);
+    lineText(a,a.fSmall.Get(),L"先停推理 · F1 停止",238,baseY+285,C_TEXT2);
     const automation::json::Value cal = a.automation.calibration();
     if (cal.at("ok").asBool(false)) {
         wchar_t line[256];
@@ -2167,6 +2207,22 @@ static void handleCommand(App& a, int id) {
     case CMD_TAB_DIAG: a.tab = 1; refreshSelectedDiagnostics(a); break;
     case CMD_TAB_SET: a.tab = 2; break;
     case CMD_TAB_AUTO: a.tab = 4; break;
+    case CMD_DXJP_DESKTOP:
+    case CMD_DXJP_FINE:
+    case CMD_DXJP_WGC: {
+        if (!a.cfg.isSender() || a.ndiReceivePanel || a.phoneMode!=PhoneMode::Dxjp ||
+            a.engine.running() || (a.jobs && a.jobs->active()) || customCapture(a.ini)) break;
+        const bool wgc = id == CMD_DXJP_WGC;
+        const bool fine = id == CMD_DXJP_FINE;
+        auto updated = a.ini;
+        updated.set("Sender","dxjp_screen_wgc", wgc ? "1" : "0");
+        updated.set("Sender","dxgi_fine_timer", fine ? "1" : "0");
+        AppError err;
+        if (!updated.save(err)) { showError(a,err); break; }
+        a.ini = std::move(updated);
+        setNotice(a, wgc ? L"已选 WGC。采集屏幕中心，系统可能显示边框。" : fine ? L"已选 DXGI 高刷。停发时释放计时请求。" : L"已选 DXGI 常规。采集屏幕中心。");
+        break;
+    }
     case CMD_JPEG_RESTART:
     case CMD_DXJP_SIZE:
     case CMD_JPEG_DETAIL:
@@ -2266,7 +2322,7 @@ static void handleCommand(App& a, int id) {
     case CMD_AUTO_TARGET_CLOSE: a.automation.closeTarget(); break;
     case CMD_AUTO_MOTION_STATIC: a.automation.setMotion("static", 0, 1); break;
     case CMD_AUTO_MOTION_JUMP: a.automation.setMotion("jump", 120, 0.8); break;
-    case CMD_AUTO_MOTION_DRIFT: a.automation.setMotion("drift", 120, 0.8); break;
+    case CMD_AUTO_MOTION_DRIFT: a.automation.setMotion("mixed", 44, 1./6.4); break;
     case CMD_AUTO_MOTION_RUN: a.automation.setMotion("run", 120, 0.8); break;
     case CMD_AUTO_MOTION_FLY: a.automation.setMotion("fly", 140, 0.7); break;
     case CMD_AUTO_CALIBRATE: {
@@ -2282,7 +2338,7 @@ static void handleCommand(App& a, int id) {
     }
     case CMD_AUTO_TUNE_START: {
         std::string error;
-        if (!a.automation.startTuning("drift", 2500, &error)) {
+        if (!a.automation.startTuning("mixed", 6400, &error)) {
             AppError e;
             e.what = L"不能开始调参";
             e.why = utf8ToWide(error);
@@ -2310,7 +2366,7 @@ static void handleCommand(App& a, int id) {
         try{
             auto job=a.jobs->testFromGui(id==CMD_ASSESS?"assess":id==CMD_MODES?"modes":id==CMD_KM_TUNE?"tune":id==CMD_RATE?"throughput":id==CMD_BENCH?"loop":"release");
             if(job.contains("error"))setNotice(a,utf8ToWide(job.at("error").asString()));
-            else setNotice(a,L"已开始测试，按 Esc 或点取消测试可中止");
+            else setNotice(a,L"已开始测试，按 F1 或点取消测试可中止");
         }catch(const std::exception& e){setNotice(a,utf8ToWide(e.what()));}
         break;
     }
@@ -2965,6 +3021,44 @@ extern "C" int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmd) {
         for (int i = 1; i < count; ++i) {
             const std::wstring_view arg(args[i]);
             if (arg == L"--hzbox") { LocalFree(args); return runHzBox(hInst); }
+            // Only this launch and its child engines inherit the override.
+            // The restart markers still enable parallel decoding on the phone.
+            if (arg == L"--flip-aware") {
+                if (!SetEnvironmentVariableW(L"LANSTREAM_FLIP_AWARE", L"1")) {
+                    ::LocalFree(args);
+                    return 2;
+                }
+                continue;
+            }
+            if (arg == L"--jpeg-handoff") {
+                if (!SetEnvironmentVariableW(L"LANSTREAM_JPEG_HANDOFF", L"1")) {
+                    ::LocalFree(args);
+                    return 2;
+                }
+                continue;
+            }
+            if (arg == L"--capture-guard") {
+                if (!SetEnvironmentVariableW(L"LANSTREAM_CAPTURE_GUARD", L"1")) {
+                    ::LocalFree(args);
+                    return 2;
+                }
+                continue;
+            }
+            if (arg == L"--auto-refresh-core") {
+                if (!SetEnvironmentVariableW(L"LANSTREAM_AUTO_REFRESH_CORE", L"1")) {
+                    ::LocalFree(args);
+                    return 2;
+                }
+                continue;
+            }
+            if (arg == L"--jpeg-single-thread") {
+                if (!SetEnvironmentVariableW(L"LANSTREAM_SERIAL_JPEG", L"1")) {
+                    ::LocalFree(args);
+                    std::fprintf(stderr, "Cannot set single-thread JPEG mode.\n");
+                    return 2;
+                }
+                continue;
+            }
             if (arg == L"--engine") {
                 hasEngine = true;
                 if (i + 1 < count && args[i + 1][0] != L'-') role = args[++i];

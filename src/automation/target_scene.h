@@ -46,9 +46,9 @@ public:
 
     // World target center on screen and its current on-screen center.
     POINT worldCenter() const;
-    void sampleMotion(POINT& world, POINT& screen, int& elapsed) const {
+    void sampleMotion(POINT& world, POINT& screen, int& elapsed, int* stage=nullptr) const {
         std::lock_guard<std::mutex> lock(mutex_);
-        world=world_;screen=screen_;elapsed=sampleMs_;
+        world=world_;screen=screen_;elapsed=sampleMs_; if(stage)*stage=stage_;
     }
     POINT screenCenter() const;
     RECT windowRect() const;
@@ -61,7 +61,8 @@ private:
     void place();
 
     std::chrono::steady_clock::time_point motionStart_;
-    int sampleMs_=-1;
+    int sampleMs_=-1, stage_=-1;
+    int paintCut_=0,paintWall_=0;
     // Written on the scene thread only. Expose aggregates to throughput trials.
     long long lastPaintUs_ = 0;
     unsigned pulse_ = 0;
@@ -84,7 +85,8 @@ private:
     std::atomic<double> panGain_{1.0};
     double phase_ = 0;
     int windowSize_=360;
-    bool fixedViewport_=false;
+    // Window capture follows the HWND, so moving the window cannot simulate motion.
+    bool fixedViewport_=true;
     POINT paintOffset_{}; // Only the window thread reads and writes this.
     POINT base_{0, 0};
     std::function<POINT()> feedback_;

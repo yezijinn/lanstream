@@ -1,5 +1,6 @@
 ﻿// gui.cpp - 通用工具、INI、诊断、进程、预览实现
 #include "gui.h"
+#include "../automation/ndi_io_sample.h"
 #include "../common/ndi_runtime.h"
 #include "../common/protocol.h"
 #include "../common/jpeg_quality.h"
@@ -923,7 +924,7 @@ void EngineProcess::closeHandles() {
     // Job 先关：KILL_ON_JOB_CLOSE 会结束仍挂在 Job 上的引擎；再关进程/线程句柄。
     if (hJob_) { ::CloseHandle(hJob_); hJob_ = nullptr; }
     // 进程可能已自然退出但句柄仍在；统一在此关闭，避免重复启动/析构时泄漏。
-    if (hProc_) { ::CloseHandle(hProc_); hProc_ = nullptr; }
+    if (hProc_) { automation::cleanupChildIo(hProc_,pid_); ::CloseHandle(hProc_); hProc_ = nullptr; }
     if (hThread_) { ::CloseHandle(hThread_); hThread_ = nullptr; }
     pid_ = 0;
     startTick_ = 0;
@@ -1073,6 +1074,7 @@ bool EngineProcess::start(const std::wstring& role, const std::wstring& configPa
     exitCode_ = 0;
     startTick_ = ::GetTickCount64();
     fps_ = -1.0;
+    captureCounters_ = {};
     lowFps_ = false;
     lines_.clear();
     logReadSize_ = -1;
@@ -1090,12 +1092,28 @@ bool EngineProcess::stop(AppError& err) {
         closeHandles();
         return true;
     }
-    // 先尝试温和结束：附加控制台并发送 CTRL_BREAK（隐藏窗口引擎可能无控制台，失败即兜底）
-    // GUI 进程没有控制台。AttachConsole(pid) 会把 GUI 也挂到引擎的控制台，
-    // 随后的 CTRL_BREAK 会同时打到 GUI，导致“点停止把界面一起关掉”。
-    // 因此这里直接终止引擎进程；控制台场景仍可用 Ctrl+C 优雅退出。
-    ::TerminateProcess(hProc_, 1);
-    ::WaitForSingleObject(hProc_, 1000);
+    // Terminating a GPU-sharing client can invalidate the publisher's
+    // cross-process fences. Let the engine retire the last copy first.
+    wchar_t name[80]{};
+    swprintf_s(name,L"Local\\LanStream.SurfaceStop.%lu",pid);
+    HANDLE signal=OpenEventW(EVENT_MODIFY_STATE,FALSE,name);
+    if (signal) {
+        // Keep ownership if the engine is still retiring shared GPU work.
+        // A retry must never start a second reader over a live consumer.
+        const bool retired=SetEvent(signal) && WaitForSingleObject(hProc_,2000)==WAIT_OBJECT_0;
+        CloseHandle(signal);
+        if (!retired) {
+            err.what=L"画面采集仍在停止";
+            err.why=L"发射引擎尚未释放图形资源。";
+            err.next=L"请稍等片刻，再次停止发射后再切换。";
+            err.detail=L"PID="+std::to_wstring(pid);
+            err.code=L"SURFACE_STOP_PENDING";
+            return false;
+        }
+    } else {
+        ::TerminateProcess(hProc_, 1);
+        ::WaitForSingleObject(hProc_, 1000);
+    }
     ::GetExitCodeProcess(hProc_, &code);
     bool stopped = code != STILL_ACTIVE;
     // 用户主动停止不是崩溃：TerminateProcess 的退出码不应显示为异常。
@@ -1136,6 +1154,7 @@ void EngineProcess::refreshLog() {
     if (size == 0) {
         lines_.clear();
         fps_ = -1.0;
+        captureCounters_ = {};
         lowFps_ = false;
         logReadSize_ = 0;
         return;
@@ -1170,8 +1189,10 @@ void EngineProcess::refreshLog() {
     if (all.size() > 200) lines_.assign(all.end() - 200, all.end());
     else lines_ = all;
     fps_ = -1.0;
+    captureCounters_ = {};
     lowFps_ = false;
     for (const std::wstring& line : lines_) {
+        captureCounters_.update(line);
         // [统计] FPS=238.0 ... 或 [统计] fps=58.0 ...
         size_t p = line.find(L"FPS=");
         if (p == std::wstring::npos) p = line.find(L"fps=");
@@ -1185,9 +1206,10 @@ void EngineProcess::refreshLog() {
         // 源端没有新帧”在真实日志中不存在，导致黄色提示条永不出现。
         if (line.find(L"桌面静止") != std::wstring::npos ||
             line.find(L"画面静止") != std::wstring::npos ||
-            line.find(L"源端没有持续产生新帧") != std::wstring::npos)
+            line.find(L"采集间隔较长") != std::wstring::npos)
             lowFps_ = true;
-        if (line.find(L"画面恢复") != std::wstring::npos) lowFps_ = false;
+        if (line.find(L"画面恢复") != std::wstring::npos ||
+            line.find(L"采集帧率已恢复") != std::wstring::npos) lowFps_ = false;
     }
 }
 

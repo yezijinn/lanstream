@@ -26,3 +26,5 @@ __pycache__/
 # System files
 Thumbs.db
 desktop.ini
+
+/build/
