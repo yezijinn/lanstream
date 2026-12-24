@@ -7,6 +7,7 @@
 #include "phone_trial.h"
 #include "capture_report.h"
 #include "target_scene.h"
+#include "tuner.h"
 #include "stability_trial.h"
 #include "tracking_hint.h"
 #include <functional>
@@ -30,7 +31,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
     const int dxjpPayload=ini.get("Sender","dxjp_payload","1200")=="1400"?1400:1200;
     const bool gpuBoost=ini.get("Sender","gpu_boost","0")=="1";
     const bool gpuFlush=ini.get("Sender","gpu_flush","0")=="1";
-    const int jpegQuality=std::clamp(std::stoi(ini.get("Automation","bench_quality","88")),70,100);
+    int jpegQuality=std::clamp(std::stoi(ini.get("Automation","bench_quality","88")),70,100);
     const auto fastWake=mode=="throughput"?ini.get("Automation","bench_fast_wake","inherit"):std::string("inherit");
     const bool captureTrace=mode=="throughput" && ini.get("Automation","bench_capture_trace","0")=="1";
     const bool verifyInput=captureTrace && ini.get("Automation","bench_verify_input","0")=="1";
@@ -74,10 +75,12 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
     if(!guard.owned){notice(L"已有联调任务");return 2;}
     McpClient phone;
     PhoneTrial t(phone);
+    const bool adaptive=mode=="adaptive";
+    V device;
     const bool modes=mode=="modes";
     const bool capacity=mode=="capacity";
     const bool calibration=mode=="calibrate";
-    const bool needsMouse=mode!="assess" && mode!="scheduler" && !modes && !capacity && mode!="throughput";
+    const bool needsMouse=mode!="rateplan" && mode!="assess" && mode!="scheduler" && !modes && !capacity && mode!="throughput";
     POINT old{};GetCursorPos(&old);
     struct RestoreCursor {POINT pos; bool active; ~RestoreCursor(){if(active) SetCursorPos(pos.x,pos.y);}} restore{old,needsMouse};
     std::unique_ptr<RawMouse> raw;
@@ -178,7 +181,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                 checkTrialStop(cancel);
             }
         }
-        if (needsMouse) checkBenchCategory(model.at("classCount"), t.read("classRules"));
+        if (needsMouse && !adaptive) checkBenchCategory(model.at("classCount"), t.read("classRules"));
         }
         meta["captureTrace"]=captureTrace;meta["verifyInput"]=verifyInput;
         if(fastWake!="inherit")meta["fastWake"]=fastWake=="1";
@@ -190,8 +193,42 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             if(!status.at("foreground").asBool())throw std::runtime_error("open phone app");
             return assess(ini,t,status,side,record,notice,fps,cancel,mode=="scheduler",rates);
         }
+        if(adaptive){
+            check(status.at("foreground").asBool() && !status.at("inference").at("running").asBool(true)
+                && !t.read("trigger").asBool(true),"请停推理、关闭扳机并保持手机在前台");
+            check(mouse.at("trialLeaseMs").asInt()==1000 && mouse.at("buttonStamp").asInt(-1)>=0,
+                "请更新手机应用并连接支持按键保护的盒子");
+            notice(L"一键调参 1/3 · 设备评估中，稍后会移动鼠标，F1 停止");
+            assess(ini,t,status,side,record,notice,fps,cancel,false,rates,nullptr,&device);
+            checkTrialStop(cancel);
+            const auto after=t.call("mouse_status");
+            check(after.at("connected").asBool() && !after.at("output").asBool(true) &&
+                after.at("kind").asString()==mouse.at("kind").asString() && after.at("buttons").asInt(-1)==0 &&
+                after.at("buttonStamp").asInt(-1)==mouse.at("buttonStamp").asInt(-2),
+                "评估时检测到鼠标按键或设备变化，已停止");
+            rates={static_cast<int>(device.at("stable").asInt())};
+            jpegQuality=static_cast<int>(device.at("quality").asInt());
+            t.set("incrementalJpeg",device.at("incremental"));
+        }
+        if(mode=="rateplan" || (mode=="tune" && rates.empty())){
+            check(status.at("foreground").asBool() && !status.at("inference").at("running").asBool(true),
+                  "idle foreground phone required");
+            std::vector<int> picked;
+            assess(ini,t,status,side,record,notice,fps,cancel,false,rates,&picked);
+            rates=picked;
+            if(mode=="rateplan"){
+                check(t.restore(),"rate plan restore failed");
+                record("completed",PhoneTrial::arg("restored",true));
+                return 0;
+            }
+            auto after=t.call("mouse_status");
+            check(after.at("connected").asBool() && !after.at("output").asBool(true) &&
+                  after.at("kind").asString()==mouse.at("kind").asString() &&
+                  after.at("buttons").asInt(-1)==0 && after.at("buttonStamp").asInt(-1)==mouse.at("buttonStamp").asInt(-2),
+                  "mouse changed during rate preflight");
+        }
         if(needsMouse) raw=std::make_unique<RawMouse>(folder/L"hid.csv");
-        if(needsMouse && makcu) trace.start();
+        if(needsMouse && makcu && !adaptive) trace.start();
         TargetScene scene;
         scene.setCrop(side);
         bool opened=scene.open(utf8ToWide(ini.get("Automation","target_image")),&error);
@@ -230,7 +267,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             data["down"]=s.down;data["up"]=s.up;data["otherButtons"]=s.otherButtons;record(phase,data);return s;
         };
         wait(300);
-        if(needsMouse){
+        if(needsMouse && !adaptive){
         auto& hid=*raw;
         double cross[2]{},energy[2]{};
         int largest=0;
@@ -282,17 +319,17 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
         scene.setFeedback([&hid]{return hid.camera();});scene.setPanGain(DriftEvidence::pan);
         }
         checkpoint();
-        t.set("score",0.4);t.set("iou",0.4);t.set("rootLowLatency",mode=="throughput" && ini.get("Automation","bench_root","0")=="1");
+        if(!adaptive){t.set("score",0.4);t.set("iou",0.4);}t.set("rootLowLatency",mode=="throughput" && ini.get("Automation","bench_root","0")=="1");
         const auto floorMode=ini.get("Automation","bench_floor","phone");
         if(mode=="throughput" && floorMode!="phone")t.set("rootFloor",floorMode=="1");
 
         if(!status.at("performanceEnabled").asBool()){ t.stats=true; t.call("performance_set_enabled",PhoneTrial::arg("enabled",true)); }
-        if(needsMouse){
-        t.set("trigger",false);t.set("recoil",false);t.set("profiles","[]");
+        if(needsMouse && !adaptive){
+        t.set("trigger",false);t.set("recoil",false);t.set("profiles","[]",true);
         t.set("category",2);t.set("range",1);t.set("sens",0.4);
         t.set("kp",0.55);t.set("ki",0);t.set("kd",std::stod(ini.get("Automation","trial_kd","0")));
         t.set("outputMax",16);t.set("ramp",0);t.set("weightX",1);t.set("weightY",1);t.set("lead",false);
-        t.set("key",mode=="release"?1:0);t.set("automaticAim",mode!="release");
+        t.set("key",mode=="release"?1:0,true);t.set("automaticAim",mode!="release",true);
         }
         if(stability){
             check(trajectory.good(),"tracking log unavailable");
@@ -319,7 +356,11 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
         record("settings",settings);
         bool passed=true;
         if(rates.empty() && capacity) rates={60,90,120,144,165,200,240};
-        if(rates.empty()) rates=modes?std::vector<int>{165,240}:mode=="throughput"?std::vector<int>{240}:std::vector<int>{144,165};
+        if(rates.empty() && mode=="throughput")rates={240};
+        if(rates.empty()){
+            const int ceilingHz=std::min(240,assessmentRefresh(ini));
+            rates={ceilingHz*85/100,ceilingHz};
+        }
         for(int rate:rates) {
             if(mode=="release")raw->waitForLeftPress();
             const auto rateBegin=needsMouse?raw->mark():0;
@@ -459,6 +500,193 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             check(snapshot.at("width").asInt()==side && snapshot.at("height").asInt()==side &&
                 validResult(snapshot),
                 "no fresh model-size detection");
+            if(adaptive){
+                notice(L"一键调参 2/3 · 检查桌面供图和手机实际完成速度");
+                scene.setMotion("mixed",44,0.15625);
+                auto liveRate=[&](){
+                    wait(1800);
+                    auto stamp=t.call("performance_latest").at("at").asInt();
+                    double elapsed=0;long long count=0;
+                    for(int i=0;i<12 && elapsed<3.;++i){
+                        wait(500);
+                        auto sample=t.call("performance_latest");
+                        if(sample.at("at").asInt()<=stamp)continue;
+                        stamp=sample.at("at").asInt();
+                        count+=sample.at("frames").asInt();elapsed+=sample.at("seconds").asDouble();
+                    }
+                    check(elapsed>=2. && count>0,"桌面供图不足，请检查测试图和收图状态");
+                    double actual=count/elapsed;
+                    record("desktop_probe",PhoneTrial::arg("actualFps",actual));
+                    return actual;
+                };
+                double actual=liveRate();
+                if(actual<fps*.95){
+                    check(sender.stop(issue),"sender stop failed");
+                    fps=static_cast<int>(actual*.97);
+                    check(fps>=15,"电脑供图低于 15 帧，已停止");
+                    writeConfig();
+                    check(sender.start(L"sender",path.wstring(),issue),"sender restart failed");
+                    check(liveRate()>=fps*.95,"降档后供图仍不稳定，请关闭其他负载后重试");
+                }
+                auto healthy=[&](){
+                    auto current=t.call("app_status");
+                    const auto keys=t.call("mouse_status");
+                    auto eventsSeen=raw->sum(rateBegin);
+                    check(!eventsSeen.down && !eventsSeen.up && !eventsSeen.otherButtons &&
+                        keys.at("connected").asBool() && !keys.at("output").asBool(true) &&
+                        keys.at("buttons").asInt(-1)==0 && keys.at("kind").asString()==mouse.at("kind").asString() &&
+                        keys.at("buttonStamp").asInt(-1)==mouse.at("buttonStamp").asInt(-2) &&
+                        current.at("foreground").asBool() &&
+                        current.at("model").at("activeId").asString()==meta.at("modelId").asString() &&
+                        assessmentRefresh(ini)==device.at("refresh").asInt(),
+                        "手机、鼠标或屏幕状态改变，已取消推荐");
+                    checkpoint();
+                };
+                healthy();
+                // A source bitmap is rarely centered on the controller's actual
+                // aim point. Measure the settled static offset under the same
+                // guarded mouse lease, without shifting the motion ground truth.
+                {
+                    notice(L"静止校准中 · 正在对齐测试图目标，请勿操作鼠标");
+                    PhoneTrial align(phone);
+                    align.verifySettings=true;
+                    align.temporaryTune=true;
+                    align.set("profiles","[]");align.set("key",0);align.set("category",-1);
+                    align.set("automaticAim",true);align.set("lead",false);align.set("recoil",false);
+                    align.set("sens",.9);align.set("range",1.);align.set("outputMax",8.);
+                    align.set("kp",.8);align.set("ki",0.);align.set("kd",0.);
+                    // A clipped torso moves its box center as the crop moves.
+                    // Prefer a stable, enclosed head for *image alignment only*.
+                    // Never change the active model's category policy.
+                    POINT shift{};
+                    scene.setMotion("static",0,1);
+                    scene.resetCamera();
+                    wait(360);
+                    std::vector<LONG> xs,ys;
+                    long long previous=-1;
+                    for(int sampleIndex=0;sampleIndex<5;++sampleIndex){
+                        wait(50);
+                        auto view=t.call("stream_snapshot");
+                        const auto sequence=view.at("frameSequence").asInt(-1);
+                        if(sequence<0 || sequence==previous || view.at("frameDetectionAgeMs").asInt(999)>120)continue;
+                        previous=sequence;
+                        const auto& detections=view.at("detections").asArray();
+                        int matches=0;
+                        POINT candidate{};
+                        for(const auto& head:detections){
+                            if(head.at("category").asInt(-1)!=2)continue;
+                            double x=(head.at("left").asDouble()+head.at("right").asDouble())*.5;
+                            double y=(head.at("top").asDouble()+head.at("bottom").asDouble())*.5;
+                            if(x<side*.1 || y<side*.1 || x>side*.9 || y>side*.9)continue;
+                            for(const auto& body:detections){
+                                if(body.at("category").asInt(-1)!=0 || x<body.at("left").asDouble() ||
+                                   x>body.at("right").asDouble())continue;
+                                double top=body.at("top").asDouble(),bottom=body.at("bottom").asDouble();
+                                if(y<top || y>top+.45*(bottom-top))continue;
+                                ++matches;
+                                candidate={std::lround(side*.5-x),std::lround(side*.5-y)};
+                                break;
+                            }
+                        }
+                        if(matches==1){xs.push_back(candidate.x);ys.push_back(candidate.y);}
+                    }
+                    auto stable=[](std::vector<LONG>& values){
+                        std::sort(values.begin(),values.end());
+                        return values.size()>=3 && values.back()-values.front()<=5;
+                    };
+                    if(stable(xs) && stable(ys)){
+                        shift={xs[xs.size()/2],ys[ys.size()/2]};
+                        scene.alignBitmap(shift);
+                    }
+                    V seed=PhoneTrial::arg("offsetX",static_cast<int>(shift.x));
+                    seed["offsetY"]=static_cast<int>(shift.y);seed["samples"]=static_cast<int>(xs.size());
+                    record("image_anchor",seed);
+                    bool centered=false;
+                    for(int pass=0;pass<4 && !centered;++pass){
+                        scene.setMotion("static",0,1);
+                        scene.resetCamera();
+                        wait(320);
+                        healthy();
+                        auto anchor=scene.worldCenter();
+                        auto snap=t.call("stream_snapshot");
+                        check(snap.at("frameDetectionCount").asInt()>0 && snap.at("frameDetectionAgeMs").asInt(999)<150,
+                            "静止校准未找到目标，请换一张单目标图片");
+                        auto lease=align.startGuarded(mouse.at("buttonStamp").asInt());
+                        wait(380);
+                        auto current=t.call("stream_snapshot",PhoneTrial::arg("trialId",lease));
+                        check(current.at("trialRenewed").asBool() && current.at("frameDetectionCount").asInt()>0,
+                            "静止校准时目标丢失或输出中止");
+                        POINT before{},after{};
+                        check(GetCursorPos(&before)!=FALSE,"cursor not available");
+                        wait(150);
+                        align.enable(false);wait(60);
+                        check(GetCursorPos(&after)!=FALSE,"cursor not available");
+                        healthy();
+                        LONG dx=after.x-anchor.x,dy=after.y-anchor.y;
+                        V sample=PhoneTrial::arg("passIndex",pass+1);
+                        sample["dx"]=static_cast<int>(dx);sample["dy"]=static_cast<int>(dy);
+                        sample["offsetX"]=static_cast<int>(shift.x);sample["offsetY"]=static_cast<int>(shift.y);
+                        record("alignment",sample);
+                        check(std::abs(before.x-after.x)<=6 && std::abs(before.y-after.y)<=6,
+                            "静止目标未稳定，请用清晰单目标测试图");
+                        centered=std::abs(dx)<=3 && std::abs(dy)<=3;
+                        if(!centered){
+                            shift.x-=dx;shift.y-=dy;
+                            check(std::abs(shift.x)<=side/2 && std::abs(shift.y)<=side/2,"目标偏移过大，请换图");
+                            scene.alignBitmap(shift);
+                        }
+                    }
+                    check(align.restore(),"静止校准后恢复失败");
+                    check(centered,"无法对齐目标，请选单目标图片重新测试");
+                }
+                healthy();
+                notice(L"一键调参 3/3 · 八场景正序、反序和镜像验证，F1 停止");
+                Tuner paired;
+                if(!paired.start(phone,scene,"mixed",6400,notice,&error,true,fps))throw std::runtime_error(error);
+                int last=-1;
+                while(paired.running()){
+                    wait(100);
+                    auto keys=raw->sum(rateBegin);
+                    check(!keys.down && !keys.up && !keys.otherButtons,"检测到按键，已停止试调");
+                    auto info=paired.status();
+                    int done=static_cast<int>(info.at("progress").asInt());
+                    if(last!=done){
+                        last=done;
+                        auto p=PhoneTrial::arg("progress",done);
+                        p["total"]=info.at("total");p["order"]=info.at("phase");
+                        record("paired_progress",p);
+                        notice(L"八场景 "+std::to_wstring(done)+L" / "+std::to_wstring(info.at("total").asInt()));
+                    }
+                }
+                paired.stop();
+                auto result=paired.status();
+                record("paired_result",result);
+                check(result.at("bestOk").asBool(),"未找到双轴都有效的参数，请检查目标位置和鼠标反馈。"+result.at("error").asString());
+                check(result.at("recommendationReady").asBool() && result.at("mirrorOk").asBool() &&
+                    result.at("bestOk").asBool() && result.at("bestRepeatScore").isNumber(),
+                    "双向试调未通过 "+result.at("error").asString());
+                healthy();
+                t.call("stream_stop");t.stream=false;
+                check(sender.stop(issue),"sender stop failed");
+                check(restoreTrial(),"restore failed");
+                healthy();
+                check(!t.call("app_status").at("stream").at("receiving").asBool(true),"phone stop failed");
+                auto report=PhoneTrial::arg("modelId",meta.at("modelId"));
+                report["kind"]=mouse.at("kind");report["source"]="grid";
+                report["params"]=result.at("best");report["score"]=result.at("bestRepeatScore");
+                auto recommendation=PhoneTrial::arg("report",report);
+                recommendation["device"]=device;recommendation["applied"]=false;
+                checkpoint();
+                t.call("device_assessment",device);
+                checkpoint();
+                bool stored=t.storeRecommendation(report);
+                recommendation["storedOnPhone"]=stored;
+                record("recommendation",recommendation);
+                check(stored,"手机未确认调参结果，请查看电脑报告");
+                record("completed");
+                notice(L"一键调参完成 · "+std::to_wstring(fps)+L" FPS，手机已保存建议，尚未应用");
+                return 0;
+            }
             bool hasTarget=false;
             for(const auto& box:snapshot.at("detections").asArray())
                 if(box.at("category").asInt(-1)==2) hasTarget=true;

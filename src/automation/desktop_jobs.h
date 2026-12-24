@@ -427,7 +427,7 @@ class DesktopJobs {
         if(active() || app.calibrating() || app.tuning() || app.targetVisible())return fail("job active");
         auto mode=args.at("mode").asString();
         if(mode!="loop" && mode!="release" && mode!="calibrate" && mode!="tune" &&
-           mode!="assess" && mode!="scheduler" && mode!="capacity" && mode!="modes" && mode!="throughput" && mode!="matrix")return fail("unknown mode");
+           mode!="adaptive" && mode!="rateplan" && mode!="assess" && mode!="scheduler" && mode!="capacity" && mode!="modes" && mode!="throughput" && mode!="matrix")return fail("unknown mode");
         std::vector<int> rates;
         if(args.contains("rates")){
             auto& values=args.at("rates").asArray();
@@ -440,14 +440,19 @@ class DesktopJobs {
         }
         auto ini=settings();
         if(mode=="scheduler" && !args.at("compareRoot").asBool())return fail("scheduler requires compareRoot=true");
-        if(mode=="scheduler" || mode=="assess"){
+        if(mode=="adaptive" && (!rates.empty() || args.contains("quality") || args.at("compareRoot").asBool() ||
+            args.at("protocol").asString()=="ndi"))return fail("adaptive requires automatic rates, UDP and non-ROOT");
+        if(mode=="adaptive" || mode=="scheduler" || mode=="assess" || mode=="rateplan" || mode=="tune"){
+            if((mode=="rateplan" || mode=="tune") && (args.contains("referenceFps") || args.contains("compareRoot") || args.contains("seconds") || args.contains("qualityFloor")))
+                return fail("unsupported assessment options for tuning");
+            if(mode=="tune" && !rates.empty() && args.contains("displayHz"))return fail("use explicit rates or displayHz");
             if(args.contains("displayHz"))ini.set("Automation","display_hz",std::to_string(integer(args,"displayHz",0,24,1000)));
             if(args.contains("qualityFloor"))ini.set("Automation","quality_floor",std::to_string(integer(args,"qualityFloor",70,70,88)));
             if(args.contains("compareRoot") && !args.at("compareRoot").isBool())return fail("invalid compareRoot");
             if(args.contains("seconds"))ini.set("Automation","assessment_seconds",std::to_string(integer(args,"seconds",300,180,3600)));
             if(args.contains("compareRoot"))ini.set("Automation","compare_root",args.at("compareRoot").asBool()?"1":"0");
             if(args.contains("referenceFps"))ini.set("Automation","reference_fps",std::to_string(integer(args,"referenceFps",165,60,240)));
-            if(mode=="assess" && !rates.empty())return fail("assess uses automatic rates");
+            if((mode=="assess" || mode=="rateplan") && !rates.empty())return fail("assess uses automatic rates");
         }
         auto protocol=args.contains("protocol")?args.at("protocol").asString():"udp";
         if(protocol!="udp" && protocol!="ndi")return fail("bad protocol");
@@ -642,9 +647,9 @@ public:
                 std::lock_guard<std::mutex> guard(launch);
                 const bool owned=sender.running();
                 AppError err;if(!sender.stop(err))return fail("stop failed");return senderStatus(owned);});
-            add("pc_bench_start","tune stability=true moves the mouse to compare slow/fast, stop and motionCurve on/off; gainPercent=100 means 1x, optional curveSoftness and curveBend; no automatic write. throughput/tune: optional modelId temporarily switches local model and restores it. requireZeroDrops rejects any observed window drops. matrix sweeps local models x qualities x rates on UDP, restores selection. scheduler (requires compareRoot=true), assess, modes, capacity, throughput do not move mouse. Poll status.",
+            add("pc_bench_start","adaptive measures capacity then moves the mouse for paired eight-scene trials. No clicks. F1 stops. rateplan tests phone throughput at the display ceiling without moving the mouse or saving. tune without rates uses the measured plan. tune stability=true moves the mouse to compare slow/fast, stop and motionCurve on/off; gainPercent=100 means 1x, optional curveSoftness and curveBend; no automatic write. throughput/tune: optional modelId temporarily switches local model and restores it. requireZeroDrops rejects any observed window drops. matrix sweeps local models x qualities x rates on UDP, restores selection. scheduler (requires compareRoot=true), assess, modes, capacity, throughput do not move mouse. Poll status.",
                 [this](const V& a){return startTest(a);},
-                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"jpegRestart":{"type":"boolean"},"dxjpPayload":{"type":"integer","enum":[1200,1400]},"modelId":{"type":"string","minLength":1,"maxLength":128},"gainPercent":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"integer","minimum":20,"maximum":160}},"stability":{"type":"boolean"},"curveSoftness":{"type":"number","minimum":0,"maximum":0.8},"curveBend":{"type":"number","minimum":-0.25,"maximum":0.25},"requireZeroDrops":{"type":"boolean"},"fastWake":{"type":"boolean"},"captureTrace":{"type":"boolean"},"verifyInput":{"type":"boolean"},"jpegDetail":{"type":"boolean"},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"quality":{"type":"integer","minimum":70,"maximum":100},"rootLowLatency":{"type":"boolean"},"rootFloor":{"type":"boolean"},"sampleSeconds":{"type":"integer","minimum":10,"maximum":180},"modelIds":{"type":"array","items":{"type":"string"}},"qualities":{"type":"array","items":{"type":"integer","minimum":70,"maximum":100}},"mode":{"type":"string","enum":["matrix","calibrate","loop","release","tune","throughput","modes","capacity","assess","scheduler"]},"displayHz":{"type":"integer","minimum":24,"maximum":1000},"qualityFloor":{"type":"integer","minimum":70,"maximum":88},"seconds":{"type":"integer","minimum":180,"maximum":3600},"compareRoot":{"type":"boolean"},"referenceFps":{"type":"integer","minimum":60,"maximum":240},"udpPolicy":{"type":"string","enum":["auto","system","fast"]},"rates":{"type":"array","items":{"type":"integer","minimum":30,"maximum":240},"maxItems":8}})");
+                R"({"protocol":{"type":"string","enum":["udp","ndi"]},"jpegRestart":{"type":"boolean"},"dxjpPayload":{"type":"integer","enum":[1200,1400]},"modelId":{"type":"string","minLength":1,"maxLength":128},"gainPercent":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"integer","minimum":20,"maximum":160}},"stability":{"type":"boolean"},"curveSoftness":{"type":"number","minimum":0,"maximum":0.8},"curveBend":{"type":"number","minimum":-0.25,"maximum":0.25},"requireZeroDrops":{"type":"boolean"},"fastWake":{"type":"boolean"},"captureTrace":{"type":"boolean"},"verifyInput":{"type":"boolean"},"jpegDetail":{"type":"boolean"},"gpuFlush":{"type":"boolean"},"gpuBoost":{"type":"boolean"},"quality":{"type":"integer","minimum":70,"maximum":100},"rootLowLatency":{"type":"boolean"},"rootFloor":{"type":"boolean"},"sampleSeconds":{"type":"integer","minimum":10,"maximum":180},"modelIds":{"type":"array","items":{"type":"string"}},"qualities":{"type":"array","items":{"type":"integer","minimum":70,"maximum":100}},"mode":{"type":"string","enum":["matrix","calibrate","loop","release","tune","throughput","modes","capacity","assess","rateplan","adaptive","scheduler"]},"displayHz":{"type":"integer","minimum":24,"maximum":1000},"qualityFloor":{"type":"integer","minimum":70,"maximum":88},"seconds":{"type":"integer","minimum":180,"maximum":3600},"compareRoot":{"type":"boolean"},"referenceFps":{"type":"integer","minimum":60,"maximum":240},"udpPolicy":{"type":"string","enum":["auto","system","fast"]},"rates":{"type":"array","items":{"type":"integer","minimum":30,"maximum":240},"maxItems":8}})");
             add("pc_bench_status","Progress, events, rateCandidates after restoration and final passed flag. Single-rate candidates are not an all-rate recommendation.",[this](const V&){return status();});
             add("pc_bench_stop","Cancel current test, optional string jobId prevents stale stops. Poll until restored.",[this](const V& args){return stopTest("mcp",args);},R"({"jobId":{"type":"string","minLength":1}})");
         };

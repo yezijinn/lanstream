@@ -33,6 +33,8 @@ struct TuneRun {
     double effort = 0;
     double gainX=0, gainY=0;
     double score = 0;
+    double repeatScore = -1;
+    double stageTail[8]{};
     int samples = 0;
     int probes = 0;
     int stageCount[8]{};
@@ -52,7 +54,7 @@ public:
     Tuner& operator=(const Tuner&) = delete;
 
     bool start(McpClient& phone, TargetScene& scene, const std::string& pattern,
-               int durationMs, Logger logger, std::string* error = nullptr);
+               int durationMs, Logger logger, std::string* error = nullptr, bool paired=false, int measuredRate=0);
     void stop();
     void requestStop() { stopping_=true; }
     bool running() const { return running_; }
@@ -61,6 +63,7 @@ public:
 
 private:
     void run();
+    bool paired_=false, neutralGrid_=false;
     bool measure(TuneRun& run, int durationMs, std::string* error, bool mirror=false);
     bool setParams(const TuneParams& params, std::string* error);
     void log(const std::wstring& text);
@@ -71,6 +74,7 @@ private:
     std::string pattern_ = "drift";
     int durationMs_ = 2500;
     std::string expectedKind_;
+    bool immediateMakcu_ = false;
     long long stream_=-1, model_=-1;
     bool abortTrial_=false;
 
@@ -83,6 +87,7 @@ private:
     std::string phase_ = "idle";
     std::string error_;
     TuneRun best_, validation_;
+    json::Value cross_;
     long long buttonStamp_=-1, trialId_=0;
     std::vector<TuneRun> results_;
     int progress_ = 0;

@@ -1,5 +1,51 @@
 # LanStream · Windows
 
+[2026-12-24 联调结果](docs/275-mcp186.md) · LanStream 1.27.33 与 tflite 1.29.38。更新独立按键、类别阈值与试调断线保护。
+
+[内测 173 实测](docs/268-validation173.md) · LanStream 1.27.32 与 tflite 1.29.25。满档解码补测与低帧率复核。
+
+[HTML 新手手册](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md) · [内测 171 实测](docs/267-neutral171.md) · [内测 170 实测](docs/266-repeat170.md) · [交叉验证](docs/265-cross169.md) · [一键调参实测](docs/264-oneclick168.md) · [新设备选档](docs/263-adaptive164.md) · [八场景复测](docs/262-margin161.md)
+
+内测 171 · LanStream 1.27.30 与 tflite 1.29.25。高帧率自动调参加入基础组复核。跨轮结果仍有差异。
+
+内测 170 · LanStream 1.27.29 与 tflite 1.29.25。增加整页微移、黑幕齿轮移位、推理前台服务、试调中断保护。
+
+历史内测 169 · LanStream 1.27.28 与 tflite 1.29.22。新增镜像交叉筛选。165 档两轮一致，200、240 档仍有差异。建议只保存，未自动套用。
+
+历史内测 168 · LanStream 1.27.27 与 tflite 1.29.22。「自动化 → 一键调参」会移动鼠标，F1 停止。手机保存建议，待确认采用。
+
+历史内测 164 · LanStream 1.27.23 与 tflite 1.29.22。新设备可用「帧率预检」自动选档，无需鼠标盒子。「设备评估」长测后给出建议。
+
+历史内测 161 · LanStream 1.27.20 与 tflite 1.29.22。MAKCU 即时八场景在同一轮复测固定参考组与挑战组。手册支持按导出的规则复算结果。
+
+[HTML 新手手册](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md) · [复测报告](docs/261-reference160.md)
+
+内测 160 · LanStream 1.27.19 与 tflite 1.29.22。MAKCU 即时八场景在同一轮复测固定参考组与挑战组。手册支持按导出的规则复算结果。
+
+[HTML 新手手册](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md) · [复测报告](docs/260-repeat159.md)
+
+内测 159 · LanStream 1.27.18，tflite 1.29.22。MAKCU 即时模式综合试调采用 15 组固定选拔和 2 组复测，候选采样等待改为 5 ms，镜像仍为 20 ms。手册新增两轮共同候选复核。
+
+[HTML 新手手册](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md) · [复测报告](docs/259-repeat158.md)
+
+内测 158 · LanStream 1.27.17，tflite 1.29.22。MAKCU 即时模式综合试调采用 15 组固定选拔和 2 组复测，增加镜像复核误差和离线检查。
+
+[HTML 新手手册](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md) · [复测报告](docs/257-repeat156.md)
+
+内测 156 · 手册可直接比较两份八场景原始记录，标出参数变化和误差增幅最大的动作。改动限于离线工具、测试与手册，沿用已签名的 1.29.22 和 1.27.15。
+
+[新手手册 HTML](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md)
+
+内测 155 · 同键接管与八场景复测。tflite 1.29.22（87）和 LanStream 1.27.15。MAKCU 实体键接管后，同键自动按下同时遵守原定按住期限和松开保护期。即时模式综合试调增加独立的倍率与上限组合，半径倍率固定 0.7。手册增加离线结果对比。
+
+[新手指南 HTML](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md)
+
+内测 154 · MAKCU。APP 1.29.21（86）与 LanStream 1.27.14。鼠标输出关闭时，MAKCU 的单条原始位移改为直接提交 USB。即时模式综合试调增加贴墙误差权重，减小微分增益试探。手册提供 12 种常见问题的分步检查。
+
+[新手操作手册 HTML](docs/LanStream-tflite-guide.html) · [Markdown](docs/LanStream-tflite-guide.md)
+
+内测 152 · LanStream 1.27.12 搭配 tflite 1.29.20。仅在手机报告 MAKCU 即时模式时扩展八场景试调倍率至 0.3～1.2，再细调位移上限和控制参数。仍为 17 组加镜像复核，结果需在手机核对后应用。
+
 [更新日志](更新日志.md) · [GitHub 下载](https://github.com/yezijinn/lanstream/releases/tag/20261222) · [Gitee 下载](https://gitee.com/yezijinn/lanstream/releases/tag/20261222)
 
 专用 UDP 默认用 DXGI 常规。240 Hz 下漏采时，停发后在运行页选择「DXGI 高刷」。如果更在意少漏画面，可试「WGC 少漏图」。[选择方法与三档实测](docs/高刷桌面采集.md)

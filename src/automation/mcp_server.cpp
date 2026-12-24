@@ -183,48 +183,62 @@ void McpServer::acceptLoop() {
 
 void McpServer::handleClient(std::uintptr_t socketValue) {
     const SOCKET socket = static_cast<SOCKET>(socketValue);
-    std::string request;
-    char buffer[8192];
-    std::size_t expected = 0;
-    bool haveHeader = false;
-    const auto deadline=GetTickCount64()+8000;
-    while(running_ && GetTickCount64()<deadline) {
-        fd_set reads;FD_ZERO(&reads);FD_SET(socket,&reads);
-        timeval interval{0,200000};
-        int ready=select(0,&reads,nullptr,nullptr,&interval);
-        if(ready==SOCKET_ERROR) return;
-        if(!ready) continue;
-        const int read = ::recv(socket, buffer, sizeof(buffer), 0);
-        if (read <= 0) break;
-        request.append(buffer, static_cast<std::size_t>(read));
-        if (!haveHeader) {
-            const std::size_t end = request.find("\r\n\r\n");
-            if (end != std::string::npos) {
-                haveHeader = true;
-                const std::string lengthText = header(request.substr(0, end + 4), "Content-Length");
-                expected = lengthText.empty() ? 0 : static_cast<std::size_t>(std::strtoull(lengthText.c_str(), nullptr, 10));
-                expected += end + 4;
-            }
+    BOOL immediate=TRUE;
+    setsockopt(socket,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&immediate),sizeof(immediate));
+    for (unsigned count=0;running_;++count) {
+        if (count) {
+            // No pipelining. Keep the single accept thread available after short bursts.
+            fd_set incoming; FD_ZERO(&incoming); FD_SET(socket,&incoming);
+            timeval idle{0,150000};
+            if (select(0,&incoming,nullptr,nullptr,&idle)<=0) break;
         }
-        if (haveHeader && request.size() >= expected) break;
-        if (request.size() > 8u * 1024u * 1024u) break;
+        std::string request;
+        char buffer[8192];
+        std::size_t expected = 0;
+        bool haveHeader = false;
+        const auto deadline=GetTickCount64()+8000;
+        while(running_ && GetTickCount64()<deadline) {
+            fd_set reads;FD_ZERO(&reads);FD_SET(socket,&reads);
+            timeval interval{0,200000};
+            int ready=select(0,&reads,nullptr,nullptr,&interval);
+            if(ready==SOCKET_ERROR) return;
+            if(!ready) continue;
+            const int read = ::recv(socket, buffer, sizeof(buffer), 0);
+            if (read <= 0) break;
+            request.append(buffer, static_cast<std::size_t>(read));
+            if (!haveHeader) {
+                const std::size_t end = request.find("\r\n\r\n");
+                if (end != std::string::npos) {
+                    haveHeader = true;
+                    const std::string lengthText = header(request.substr(0, end + 4), "Content-Length");
+                    expected = lengthText.empty() ? 0 : static_cast<std::size_t>(std::strtoull(lengthText.c_str(), nullptr, 10));
+                    expected += end + 4;
+                }
+            }
+            if (haveHeader && request.size() >= expected) break;
+            if (request.size() > 8u * 1024u * 1024u) break;
+        }
+
+        if(!running_) return;
+        int status = 200;
+        const bool complete=running_ && haveHeader && request.size()==expected && expected<=8u*1024u*1024u;
+        if(!complete) status=400;
+        std::string body = complete?handleRequest(request, &status):"{}";
+        std::ostringstream response;
+        response << "HTTP/1.1 " << status << " " << reason(status) << "\r\n";
+        response << "Content-Type: application/json; charset=utf-8\r\n";
+        response << "Content-Length: " << body.size() << "\r\n";
+
+        response << "Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id\r\n";
+        response << "Cache-Control: no-store\r\n";
+        const bool keep = complete && status==200 && count<255 &&
+            header(request,"X-Aim-Burst")=="1" && lower(header(request,"Connection"))=="keep-alive" &&
+            !header(request,"Content-Length").empty() && header(request,"Transfer-Encoding").empty();
+        response << (keep ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
+        response << body;
+        sendAll(socket, response.str());
+        if (!keep) break;
     }
-
-    if(!running_) return;
-    int status = 200;
-    const bool complete=running_ && haveHeader && request.size()==expected && expected<=8u*1024u*1024u;
-    if(!complete) status=400;
-    std::string body = complete?handleRequest(request, &status):"{}";
-    std::ostringstream response;
-    response << "HTTP/1.1 " << status << " " << reason(status) << "\r\n";
-    response << "Content-Type: application/json; charset=utf-8\r\n";
-    response << "Content-Length: " << body.size() << "\r\n";
-
-    response << "Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id\r\n";
-    response << "Cache-Control: no-store\r\n";
-    response << "Connection: close\r\n\r\n";
-    response << body;
-    sendAll(socket, response.str());
     ::shutdown(socket, SD_BOTH);
 }
 

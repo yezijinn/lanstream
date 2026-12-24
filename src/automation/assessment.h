@@ -1,5 +1,7 @@
 #pragma once
 #include "phone_trial.h"
+#include "verified_rate.h"
+#include "supply_gate.h"
 #include "target_scene.h"
 #include <turbojpeg.h>
 #include <chrono>
@@ -100,7 +102,7 @@ public:
 
 struct PressureScore {
     int fps=0,quality=88;
-    bool incremental=true,root=false,pass=false;
+    bool incremental=true,root=false,pass=false,senderLimited=false;
     double loss=1,latency=1e6;
 };
 
@@ -127,21 +129,25 @@ inline void checkTrialStop(const std::atomic<bool>* cancel){
 
 template<class Record,class NoticeFn>
 int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int side,Record record,
-           NoticeFn notice,int& fps,const std::atomic<bool>* cancel,bool scheduler,const std::vector<int>& rates){
+           NoticeFn notice,int& fps,const std::atomic<bool>* cancel,bool scheduler,const std::vector<int>& rates,std::vector<int>* plan=nullptr,json::Value* staged=nullptr){
     using V=json::Value;
     auto arg=PhoneTrial::arg;
     auto require=[](bool ok,const char* error){if(!ok)throw std::runtime_error(error);};
     int refresh=assessmentRefresh(ini);
+    const int target=std::min(refresh,240);
+    const bool manual=std::stoi(ini.get("Automation","display_hz","0"))!=0;
     int floorQuality=std::stoi(ini.get("Automation","quality_floor","70"));
     require(floorQuality>=70 && floorQuality<=88,"invalid quality floor");
     int seconds=std::clamp(std::stoi(ini.get("Automation","assessment_seconds","300")),180,3600);
     auto id=status.at("model").at("activeId").asString();
-    bool allowRoot=trial.read("rootLowLatency").asBool() || ini.get("Automation","compare_root","0")=="1";
+    bool allowRoot=!staged && (trial.read("rootLowLatency").asBool() || ini.get("Automation","compare_root","0")=="1");
     PressureSource source(ini,side,static_cast<int>(trial.read("port").asInt()));
-    V env=arg("refresh",refresh);env["seconds"]=seconds;env["rootTest"]=allowRoot;
+    V env=arg("refresh",refresh);env["seconds"]=plan?8:seconds;env["rootTest"]=!plan && allowRoot;
     env["modelId"]=id;env["preview"]=status.at("previewVisible");env["blackout"]=status.at("blackout");
     env["qualityFloor"]=floorQuality;
     env["score"]=trial.read("score");env["iou"]=trial.read("iou");
+    env["targetFps"]=target;env["explicitRefresh"]=manual;
+    env["source"]="preencoded-udp";
     record("environment",env);
     auto pause=[&](int ms){
         auto end=GetTickCount64()+ms;
@@ -166,7 +172,7 @@ int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int s
         source.encode(quality);
         trial.stream=true;
         trial.call("stream_start",arg("udpPolicy",ini.get("Automation","udp_policy","auto")));
-        source.start(120,20);
+        source.start(scheduler?120:std::min(120,target),20);
         pause(650);trial.call("inference_start");
         for(int i=0;i<60;i++){
             pause(150);auto snap=trial.call("stream_snapshot");
@@ -219,6 +225,8 @@ int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int s
                 // against frames that actually left Windows, aligned to the snapshot.
                 setting.loss=aligned?1-static_cast<double>(done)/static_cast<double>(aligned):1;
                 data["downstreamLoss"]=setting.loss;
+                setting.senderLimited=insufficientSupply(count,total);
+                data["senderLimited"]=setting.senderLimited;
                 setting.latency=data.at("p95UpperMs").asDouble(-1);
                 setting.pass=t==duration && done<=count && count>=.995*total && done>=.995*total &&
                         worst<=.025 && setting.latency>0 && data.at("detected").asInt()>=.99*done;
@@ -231,19 +239,61 @@ int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int s
         }
         return setting;
     };
+    // Short listing only. No mouse output or saved recommendation.
+    // Use the actual trial JPEG setting and the phone's current decoder.
+    if(plan){
+        PressureScore entry;
+        entry.incremental=trial.read("incrementalJpeg").asBool();
+        entry.quality=std::clamp(std::stoi(ini.get("Automation","bench_quality","88")),70,100);
+        require(open(entry.incremental,false,entry.quality),"rate preflight failed");
+        auto test=[&](int f){return run(entry,f,8,"rate_probe").pass;};
+        int high=verifiedRate(target,test);
+        require(high>=15,"no usable frame rate");
+        // Reject a one-off pass at the upper edge. Re-probe below it.
+        if(!test(high)){
+            high=verifiedRate(high-1,test);
+            require(high>=15 && test(high),"unstable rate preflight");
+        }
+        int lower=high*85/100;
+        if(lower>=15 && lower<high && test(lower))plan->push_back(lower);
+        plan->push_back(high);
+        close();
+        require(assessmentRefresh(ini)==refresh,"refresh changed during rate preflight");
+        auto now=trial.call("app_status");
+        require(now.at("model").at("activeId").asString()==id &&
+                now.at("foreground").asBool() && !now.at("mouse").at("output").asBool(true),
+                "device state changed during rate preflight");
+        checkTrialStop(cancel);
+        V selected=arg("refresh",refresh);selected["rates"]=V::array();
+        for(int r:*plan)selected["rates"].push_back(r);
+        selected["modelId"]=id;selected["quality"]=entry.quality;
+        selected["incremental"]=entry.incremental;selected["applied"]=false;
+        record("rate_plan",selected);
+        notice(std::wstring(L"预检通过 ")+(plan->size()>1?std::to_wstring(lower)+L" / ":L"")+std::to_wstring(high)+L" FPS，未修改设置");
+        return 0;
+    }
     // Balanced JPEG comparison. ROOT is only probed if enabled locally or explicitly requested.
     auto better=[](const PressureScore& a,const PressureScore& b){
         if(a.pass!=b.pass)return a.pass;
-        if(std::abs(a.loss-b.loss)>.003)return a.loss<b.loss;
+        if(std::abs(a.loss-b.loss)>.003+1e-9)return a.loss<b.loss;
         return a.latency>0 && (b.latency<=0 || a.latency+.1<b.latency);
     };
     int reference=std::clamp(refresh,30,240);
     if(ini.get("Automation","reference_fps")!="")reference=std::clamp(std::stoi(ini.get("Automation","reference_fps")),60,240);
+    if(!scheduler)reference=std::min(reference,target);
     PressureScore base;
+    auto decoderSample=[&](PressureScore settings){
+        auto score=run(settings,reference,10,"option");
+        if(score.senderLimited){
+            notice(L"电脑短测供图不足，按相同解码设置补测一次");
+            score=run(settings,reference,10,"option_retry");
+        }
+        return score;
+    };
     auto compare=[&](bool inc,bool root){
         PressureScore s;s.incremental=inc;s.root=root;
         if(!open(inc,root,88)){record("root_unavailable",V::object());return s;}
-        return run(s,reference,10,"option");
+        return decoderSample(s);
     };
     if(scheduler){
         require(allowRoot,"ROOT comparison not requested");
@@ -271,11 +321,43 @@ int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int s
         close();require(trial.restore(),"restore failed");
         record("completed",V::object());return 0;
     }
+    const bool entryDecoder=trial.read("incrementalJpeg").asBool();
     auto first=compare(true,false);
     auto second=compare(false,false);
-    auto third=run(second,reference,10,"option");
+    auto third=decoderSample(second);
     auto fourth=compare(true,false);
-    base=(better(second,first) && better(third,fourth))?second:fourth;
+    // Resolve conflicting capacity tests once. A sender shortfall cannot
+    // count as evidence against a decoder. Full soak remains mandatory.
+    auto decide=[&](PressureScore& a,PressureScore& b){
+        if(a.pass==b.pass || a.senderLimited || b.senderLimited || reference!=target)return;
+        auto& failed=a.pass?b:a;
+        require(open(failed.incremental,false,88),"decoder confirmation failed");
+        auto extra=run(failed,reference,20,"decoder_confirmation");
+        if(extra.pass && !extra.senderLimited)failed=extra;
+    };
+    decide(first,fourth);
+    decide(second,third);
+    // One lucky measurement cannot displace the better worst run.
+    auto worst=[&](PressureScore a,PressureScore b){return better(a,b)?b:a;};
+    auto enabled=worst(first,fourth),disabled=worst(second,third);
+    const bool comparable=!first.senderLimited && !second.senderLimited &&
+        !third.senderLimited && !fourth.senderLimited;
+    if(comparable){
+        // Require a paired win in both orders. A failed capacity gate still takes priority.
+        if(enabled.pass!=disabled.pass)base=enabled.pass?enabled:disabled;
+        else if(!enabled.pass)base=better(disabled,enabled)?disabled:enabled;
+        else base=(better(second,first) && better(third,fourth))?disabled:enabled;
+        V pair=arg("plainFirstWin",better(second,first));
+        pair["plainReverseWin"]=better(third,fourth);
+        pair["incremental"]=base.incremental;
+        record("decoder_pair",pair);
+    }
+    else{
+        // A missed send deadline says nothing about which decoder is faster.
+        // Keep the user's starting choice; the capacity and soak gates still apply.
+        base=entryDecoder?enabled:disabled;
+        record("decoder_inconclusive",arg("retainedIncremental",entryDecoder));
+    }
     if(allowRoot){
         auto elevated=compare(base.incremental,true);
         if(elevated.pass){
@@ -285,50 +367,75 @@ int assess(const IniStore& ini,PhoneTrial& trial,const json::Value& status,int s
         }
     }
     require(open(base.incremental,base.root,88),"cannot restore selected scheduler");
-    // Find the boundary, then refine it in 5 FPS steps. Never bind the search to refresh.
-    int low=0,high=0;
-    for(int rate:{60,120,180,240}){
-        auto s=run(base,rate,6,"probe");
-        if(!s.pass && !run(base,rate,8,"retry").pass){high=rate;break;}
-        low=rate;
-    }
-    if(!high)high=245;
-    while(high-low>5){
-        int mid=((high+low)/10)*5;
-        if(mid<15)break;
-        if(run(base,mid,8,"probe").pass)low=mid;else high=mid;
-    }
-    const int target=std::min(refresh,240);
+    auto search=[&](PressureScore option,int limit){
+        return verifiedRate(limit,[&](int rate){
+            auto a=run(option,rate,8,"probe");
+            return a.pass || run(option,rate,10,"retry").pass;
+        });
+    };
+    int low=search(base,target);
+    // Options at an overloaded reference may both fail. Give the other
+    // decoder a chance at full quality before reducing JPEG fidelity.
     if(low<target){
-        int previousQuality=88;
-        for(int q:{std::max(80,floorQuality),floorQuality}){
-            if(q>=previousQuality)continue;
-            previousQuality=q;
-            source.encode(q);
-            auto candidate=base;candidate.quality=q;
-            int test=std::min(target,low+15);
-            if(test<15 || !run(candidate,test,8,"quality").pass)continue;
-            base=candidate;low=test;
-            while(low+15<=target && run(base,low+15,6,"quality").pass)low+=15;
-            if(low>=target)break;
+        auto other=base;other.incremental=!base.incremental;
+        require(open(other.incremental,other.root,88),"decoder probe failed");
+        int alt=search(other,target);
+        // After a transient dip, recheck the original two full-rate wins
+        // on a fresh stream. Do not let a weak decoder skip capacity search.
+        if(alt==target && reference==target && comparable && base.pass && !base.root){
+            require(open(base.incremental,false,88),"decoder recheck failed");
+            const auto check=run(base,target,20,"decoder_recheck");
+            if(check.pass && !check.senderLimited)low=target;
+            else require(open(other.incremental,false,88),"fallback restore failed");
         }
+        if(alt>low){base=other;low=alt;}
+        else if(low!=target)require(open(base.incremental,base.root,88),"decoder restore failed");
+    }
+    for(int q:{std::max(80,floorQuality),floorQuality}){
+        if(low==target || q>=base.quality)continue;
+        source.encode(q);
+        auto candidate=base;candidate.quality=q;
+        int alt=search(candidate,target);
+        if(alt>low){low=alt;base=candidate;}
     }
     source.encode(base.quality);
+    bool triedAlternate=false;
     for(int attempt=0;attempt<5 && low>=15;attempt++){
         auto confirmed=run(base,low,seconds,"soak");
         if(confirmed.pass){
             close();require(trial.restore(),"restore failed");
+            checkTrialStop(cancel);
+            auto end=trial.call("app_status");
+            require(end.at("model").at("activeId").asString()==id,"model changed");
+            require(assessmentRefresh(ini)==refresh,"display refresh changed");
             V result=arg("action","save");
-            result["modelId"]=id;result["refresh"]=refresh;result["stable"]=low;
+            result["modelId"]=id;result["refresh"]=refresh;result["stable"]=confirmed.fps;
             result["seconds"]=seconds;result["quality"]=base.quality;
             result["incremental"]=base.incremental;result["root"]=base.root;
-            result["recommended"]=std::min(refresh,low);
+            result["recommended"]=confirmed.fps;
+            if(staged){
+                *staged=result;
+                record("verified_device",result);
+                return 0;
+            }
             trial.call("device_assessment",result);
             record("recommendation",result);
             notice(L"实测 "+std::to_wstring(low)+L" FPS · 推荐 "+std::to_wstring(std::min(refresh,low))+L" FPS · 详见手机性能页");
             record("completed",V::object());return 0;
         }
-        low-=std::max(5,(low/100)*5);
+        if(!triedAlternate && attempt<4 && low==target && !confirmed.senderLimited && !base.root){
+            triedAlternate=true;
+            auto alternate=base;
+            alternate.incremental=!base.incremental;
+            require(open(alternate.incremental,false,base.quality),"alternate decoder failed");
+            auto retry=run(alternate,low,20,"decoder_recovery");
+            if(retry.pass && !retry.senderLimited){
+                base=alternate;
+                continue; // must still pass a full soak
+            }
+            require(open(base.incremental,false,base.quality),"decoder restore after soak failed");
+        }
+        if(attempt<4)low=search(base,low-1);
     }
     throw std::runtime_error("no verified rate; check sender pacing, network and thermal state");
 }

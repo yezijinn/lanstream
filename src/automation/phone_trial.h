@@ -30,7 +30,7 @@ struct PhoneTrial {
         } catch(...) { return false; }
     }
     V read(const std::string& key) { return call("config_get",arg("key",key)).at("value"); }
-    bool verifySettings=false;
+    bool verifySettings=false, temporaryTune=false;
     void write(const V& args) {
         const auto reply=call("config_set",args);
         if(!verifySettings)return;
@@ -41,9 +41,10 @@ struct PhoneTrial {
             : expected.dump()==actual.dump()))return;
         throw std::runtime_error("setting not confirmed: "+args.at("key").asString());
     }
-    void set(const std::string& key,V value) {
+    void set(const std::string& key,V value,bool temporaryField=false) {
         if(!original.count(key)) original[key]=read(key);
         V args=arg("key",key); args["value"]=value;
+        if(temporaryTune || temporaryField)args["temporaryTune"]=true;
         write(args);
     }
     long long startGuarded(long long stamp) {

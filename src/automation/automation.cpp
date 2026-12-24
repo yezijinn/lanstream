@@ -541,6 +541,7 @@ void Automation::registerServerTools() {
         return value;
     });
     server_.setHandler("pc_phone_call", [this](const json::Value& args) {
+        LARGE_INTEGER entry{}; QueryPerformanceCounter(&entry);
         std::string error;
         const json::Value result = phone_.callJson(args.at("name").asString(),
                                                    args.at("arguments").isObject()?args.at("arguments"):json::Value::object(), &error);
@@ -548,6 +549,17 @@ void Automation::registerServerTools() {
         json::Value value = json::Value::object();
         value["ok"] = true;
         value["result"] = result;
+        if (args.at("name").asString()=="mouse_raw_move") {
+            const auto& t=McpClient::timing;
+            value["entryQpc"]=entry.QuadPart;
+            value["beginQpc"]=t.begin;
+            value["sendQpc"]=t.send;
+            value["sentQpc"]=t.sent;
+            value["headersQpc"]=t.headers;
+            value["phonePeekNs"]=t.peekNs;
+            value["phoneFirstNs"]=t.firstNs;
+            value["phoneDispatchNs"]=t.dispatchNs;
+        }
         return value;
     });
     server_.setHandler("pc_target_open", [this](const json::Value& args) {

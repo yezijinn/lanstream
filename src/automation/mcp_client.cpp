@@ -3,6 +3,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 
@@ -69,10 +71,106 @@ std::string headerValue(const std::string& headers, const std::string& name) {
 
 // Client methods serialize access. Reuse WinHTTP setup, but never share a
 // request, cookies or credentials between two explicit phone connections.
+static long long ticks();
 struct McpClient::Transport {
+    // Only for the paired phone's small, fixed-length local MCP exchanges.
+    // Never retry a request once any part could have reached the phone.
+    SOCKET direct=INVALID_SOCKET;
+    ULONGLONG last=0;
+    bool initialized=false;
+    void resetSocket(){
+        if(direct!=INVALID_SOCKET)closesocket(direct);
+        direct=INVALID_SOCKET;
+    }
+    ~Transport(){resetSocket();if(initialized)WSACleanup();}
+    bool prepare(const std::string& host,int port){
+        if(direct!=INVALID_SOCKET && GetTickCount64()-last<1200)return true;
+        resetSocket();
+        sockaddr_in addr{};
+        if(InetPtonA(AF_INET,host.c_str(),&addr.sin_addr)!=1)return false;
+        auto ip=ntohl(addr.sin_addr.s_addr);
+        if((ip>>24)!=10 && (ip>>20)!=0xac1 && (ip>>16)!=0xc0a8)return false;
+        if(!initialized){
+            WSADATA d{};
+            if(WSAStartup(MAKEWORD(2,2),&d))return false;
+            initialized=true;
+        }
+        addr.sin_family=AF_INET;
+        addr.sin_port=htons(static_cast<u_short>(port));
+        SOCKET s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+        if(s==INVALID_SOCKET)return false;
+        DWORD one=1,timeout=1500;
+        u_long nb=1;
+        auto fail=[&](){closesocket(s);return false;};
+        if(ioctlsocket(s,FIONBIO,&nb))return fail();
+        if(::connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))){
+            if(WSAGetLastError()!=WSAEWOULDBLOCK)return fail();
+            WSAPOLLFD poll{s,POLLWRNORM,0};
+            if(WSAPoll(&poll,1,250)!=1 || !(poll.revents&POLLWRNORM) ||
+                (poll.revents&(POLLERR|POLLHUP|POLLNVAL)))return fail();
+        }
+        nb=0;
+        if(ioctlsocket(s,FIONBIO,&nb) ||
+           setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<char*>(&one),sizeof(one)) ||
+           setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout)) ||
+           setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof(timeout)))return fail();
+        direct=s;
+        return true;
+    }
+    json::Value exchange(const std::string& request,int* status,std::string* headers,std::string* error){
+        auto fail=[&](){
+            resetSocket();
+            if(error)*error="Phone MCP delivery uncertain. Check mouse status before continuing.";
+            return json::Value();
+        };
+        timing.send=ticks();
+        auto deadline=GetTickCount64()+1500;
+        for(size_t off=0;off<request.size();){
+            int n=::send(direct,request.data()+off,static_cast<int>(request.size()-off),0);
+            if(n<=0)return fail();
+            off+=n;
+        }
+        timing.sent=ticks();
+        std::string reply;
+        size_t end=std::string::npos;
+        char buf[4096];
+        for(;;){
+            if(GetTickCount64()>=deadline)return fail();
+            int n=recv(direct,buf,sizeof(buf),0);
+            if(n<=0)return fail();
+            reply.append(buf,n);
+            if(end==std::string::npos){
+                auto pos=reply.find("\r\n\r\n");
+                if(pos==std::string::npos){if(reply.size()>8192)return fail();continue;}
+                timing.headers=ticks();
+                *headers=reply.substr(0,pos+4);
+                auto len=headerValue(*headers,"Content-Length");
+                if(reply.compare(0,13,"HTTP/1.1 200 ")!=0 || len.empty() || len.size()>6 ||
+                   len.find_first_not_of("0123456789")!=std::string::npos ||
+                   !headerValue(*headers,"Transfer-Encoding").empty())return fail();
+                end=pos+4+std::stoul(len);
+            }
+            if(reply.size()>=end)break;
+        }
+        if(reply.size()!=end)return fail();
+        std::string why;
+        auto result=json::Value::parse(reply.substr(headers->size()),&why);
+        if(!why.empty() || !result.isObject())return fail();
+        *status=200;
+        last=GetTickCount64();
+        if(headerValue(*headers,"Connection")!="keep-alive")resetSocket();
+        return result;
+    }
+
     Handle session;
     Handle connection;
 };
+thread_local McpClient::Timing McpClient::timing{};
+static long long ticks() {
+    LARGE_INTEGER value{};
+    QueryPerformanceCounter(&value);
+    return value.QuadPart;
+}
 McpClient::McpClient() = default;
 McpClient::~McpClient() = default;
 
@@ -172,6 +270,7 @@ json::Value McpClient::post(const json::Value& payload, int* status, std::string
         if (error) *error = "MCP host is empty";
         return json::Value();
     }
+    timing={}; timing.begin=ticks();
     const std::string body = payload.dump();
     if (!transport_) {
         auto http=std::make_unique<Transport>();
@@ -190,6 +289,18 @@ json::Value McpClient::post(const json::Value& payload, int* status, std::string
         }
         transport_=std::move(http);
     }
+    const auto op=payload.at("params").at("name").asString();
+    if (connected_ && !session_.empty() && payload.at("method").asString()=="tools/call" &&
+        (op=="mouse_status" || op=="mouse_raw_move") && body.size()<=4096 &&
+        session_.size()<256 && token_.size()<2048 &&
+        session_.find_first_of("\r\n")==std::string::npos && token_.find_first_of("\r\n")==std::string::npos &&
+        transport_->prepare(host_,port_)) {
+        std::string req="POST /mcp HTTP/1.1\r\nHost: "+host_+":"+std::to_string(port_)+
+            "\r\nConnection: keep-alive\r\nX-Aim-Burst: 1\r\nX-Aim-Desktop: 1\r\nContent-Type: application/json\r\n";
+        if(!token_.empty())req+="Authorization: Bearer "+token_+"\r\n";
+        req+="Mcp-Session-Id: "+session_+"\r\nContent-Length: "+std::to_string(body.size())+"\r\n\r\n"+body;
+        return transport_->exchange(req,status,headers,error);
+    }
     Handle request(WinHttpOpenRequest(transport_->connection.handle, L"POST", L"/mcp", nullptr,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0));
     if (!request.handle) {
@@ -197,17 +308,27 @@ json::Value McpClient::post(const json::Value& payload, int* status, std::string
         return json::Value();
     }
 
-    std::wstring extra;
+    // Opt into the phone's bounded persistent connection. connect() already
+    // initializes the session before the first tool call.
+    std::wstring extra = L"X-Aim-Burst: 1\r\nX-Aim-Desktop: 1\r\n";
     extra += L"Content-Type: application/json; charset=utf-8\r\n";
     extra += L"Accept: application/json, text/event-stream\r\n";
     if (!token_.empty()) extra += L"Authorization: Bearer " + widen(token_) + L"\r\n";
     if (!session_.empty()) extra += L"Mcp-Session-Id: " + widen(session_) + L"\r\n";
 
+    DWORD disabled = WINHTTP_DISABLE_REDIRECTS;
+    if (!WinHttpSetOption(request.handle, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled))) {
+        if (error) *error="Cannot disable MCP redirects";
+        return json::Value();
+    }
+    timing.send=ticks();
     BOOL ok = WinHttpSendRequest(request.handle, extra.c_str(),
                                  static_cast<DWORD>(extra.size()), body.empty() ? nullptr : const_cast<char*>(body.data()),
                                  static_cast<DWORD>(body.size()),
                                  static_cast<DWORD>(body.size()), 0);
+    timing.sent=ticks();
     if (ok) ok = WinHttpReceiveResponse(request.handle, nullptr);
+    timing.headers=ticks();
     if (!ok) {
         if (error) *error = "MCP request failed (WinHTTP " + std::to_string(GetLastError()) + ")";
         return json::Value();
@@ -231,10 +352,10 @@ json::Value McpClient::post(const json::Value& payload, int* status, std::string
         if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RAW_HEADERS_CRLF,
                                 WINHTTP_HEADER_NAME_BY_INDEX, raw.data(), &headerSize,
                                 WINHTTP_NO_HEADER_INDEX)) {
-            const std::string text = narrow(raw.c_str(), -1);
+            const std::string text = narrow(raw.data(), static_cast<int>(headerSize / sizeof(wchar_t)));
             if (headers) *headers = text;
             const std::string sessionId = headerValue(text, "Mcp-Session-Id");
-            if (!sessionId.empty()) session_ = sessionId;
+            if (payload.at("method").asString()=="initialize" && !sessionId.empty() && sessionId.find_first_of("\r\n")==std::string::npos) session_ = sessionId;
         }
     }
 
@@ -275,6 +396,11 @@ json::Value McpClient::requestLocked(const std::string& method, const json::Valu
     std::string headers;
     std::string postError;
     json::Value reply = post(payload, &status, &headers, &postError);
+    if (reply.isObject()) {
+        timing.peekNs=reply.at("peekNs").asInt();
+        timing.firstNs=reply.at("firstNs").asInt();
+        timing.dispatchNs=reply.at("dispatchNs").asInt();
+    }
     if (!postError.empty()) {
         setError(postError, error);
         return json::Value();

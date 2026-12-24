@@ -135,7 +135,7 @@ LRESULT CALLBACK TargetScene::windowProc(HWND hwnd, UINT message, WPARAM wParam,
                     } else
                     BitBlt(dc,x,y,scene->width_,scene->height_,scene->memory_,0,0,SRCCOPY);
                     if(scene->paintWall_){
-                        const int mid=x+scene->width_/2, wall=scene->paintWall_;
+                        const int mid=(scene->fixedViewport_?client.right/2+scene->paintMotionX_:x+scene->width_/2), wall=scene->paintWall_;
                         RECT cover=wall>0 ? RECT{mid+32-wall,0,client.right,client.bottom}
                                           : RECT{0,0,mid-32-wall,client.bottom};
                         FillRect(dc,&cover,static_cast<HBRUSH>(GetStockObject(DKGRAY_BRUSH)));
@@ -361,13 +361,20 @@ void TargetScene::run(std::promise<bool>& ready) {
             screen_.x = world_.x - dx;
             screen_.y = world_.y - dy;
         }
+        const auto shift=alignment_;
         guard.unlock();
         if (HWND window = hwnd_) {
-            const POINT center = screenCenter();
+            POINT center = screenCenter();
+            const auto motionX=center.x-base_.x;
+            if(fixedViewport_){
+                center.x+=shift.x;
+                center.y+=MulDiv(shift.y,height_-cut,height_);
+            }
             const bool moved = center.x != lastCenter.x || center.y != lastCenter.y;
             if (moved && fixedViewport_) {
                 // A moving window exposes the desktop once displacement exceeds
                 // the 20 px border. Translate the bitmap instead, without scaling.
+                paintMotionX_=motionX;
                 paintOffset_={center.x-base_.x,center.y-base_.y};
                 lastCenter=center;
             } else if (moved) {

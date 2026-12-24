@@ -21,6 +21,10 @@ struct McpTool {
 // object per HTTP POST (no SSE), so a request/response loop is enough.
 class McpClient {
 public:
+    // Timestamps belong to the synchronous calling thread, never a shared last request.
+    struct Timing { long long begin=0, send=0, sent=0, headers=0, peekNs=0, firstNs=0, dispatchNs=0; };
+    static thread_local Timing timing;
+
     McpClient();
     ~McpClient();
     McpClient(const McpClient&) = delete;

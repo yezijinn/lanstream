@@ -131,7 +131,7 @@ CMD_AUTO_TARGET_OPEN, CMD_AUTO_TARGET_CLOSE,
 CMD_AUTO_MOTION_STATIC, CMD_AUTO_MOTION_JUMP, CMD_AUTO_MOTION_DRIFT,
 CMD_AUTO_MOTION_RUN, CMD_AUTO_MOTION_FLY,
 CMD_AUTO_CALIBRATE, CMD_AUTO_TUNE_START, CMD_AUTO_TUNE_STOP,
-CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL, CMD_DXJP_SIZE, CMD_JPEG_RESTART,
+CMD_GPU_BOOST, CMD_GPU_FLUSH, CMD_MATRIX, CMD_MATRIX_STOP, CMD_ASSESS, CMD_ADAPTIVE, CMD_RATE_PLAN, CMD_AUTO_MOUSE_SCAN, CMD_AUTO_MOUSE_CONNECT, CMD_AUTO_MOUSE_DISCONNECT, CMD_AUTO_MOUSE_TEST, CMD_KM, CMD_BENCH, CMD_RELEASE_CHECK, CMD_RATE, CMD_MODES, CMD_KM_TUNE, CMD_HELP_AUTO, CMD_HELP_PREV, CMD_HELP_NEXT, CMD_AGENT_COPY, CMD_JPEG_DETAIL, CMD_DXJP_SIZE, CMD_JPEG_RESTART,
     CMD_DXJP_DESKTOP, CMD_DXJP_WGC, CMD_DXJP_FINE
 };
 
@@ -1595,6 +1595,7 @@ static void drawAutomationPage(App& a) {
     button(a, scaled(a, 452, baseY + 44, 90, 30), L"浏览", CMD_AUTO_BROWSE, C_SURFACE2);
     button(a, scaled(a, 42, baseY + 86, 130, 30), L"打开测试图", CMD_AUTO_TARGET_OPEN, C_PRIMARY);
     button(a, scaled(a, 182, baseY + 86, 130, 30), L"关闭测试图", CMD_AUTO_TARGET_CLOSE, C_SURFACE2);
+    button(a,scaled(a,326,baseY+86,254,30),L"一键调参 · 会移动鼠标",CMD_ADAPTIVE,C_PRIMARY);
     button(a, scaled(a, 42, baseY + 128, 96, 30), L"静止", CMD_AUTO_MOTION_STATIC, C_SURFACE2);
     button(a, scaled(a, 146, baseY + 128, 96, 30), L"跳跃", CMD_AUTO_MOTION_JUMP, C_SURFACE2);
     button(a, scaled(a, 250, baseY + 128, 96, 30), L"飘飞", CMD_AUTO_MOTION_FLY, C_SURFACE2);
@@ -1605,7 +1606,7 @@ static void drawAutomationPage(App& a) {
              : L"请先在手机关闭输出。校准时保持鼠标静止。", 42, baseY + 212, C_TEXT2);
     button(a,scaled(a,428,baseY+270,152,30),L"设备评估",CMD_ASSESS,C_PRIMARY);
     button(a,scaled(a,42,baseY+270,180,30),L"双帧率试调",CMD_KM_TUNE,C_PRIMARY);
-    lineText(a,a.fSmall.Get(),L"先停推理 · F1 停止",238,baseY+285,C_TEXT2);
+    button(a,scaled(a,236,baseY+270,178,30),L"帧率预检",CMD_RATE_PLAN,C_SURFACE2);
     const automation::json::Value cal = a.automation.calibration();
     if (cal.at("ok").asBool(false)) {
         wchar_t line[256];
@@ -1616,18 +1617,18 @@ static void drawAutomationPage(App& a) {
         lineText(a, a.fSmall.Get(), line, 42, baseY + 238, C_SUCCESS_TEXT);
     }
 
-    lineText(a, a.fSmall.Get(), L"双帧率试调、闭环和松键只测类别 2。请先在手机允许该类。", 42, baseY + 270, C_TEXT2);
-    lineText(a, a.fSmall.Get(), L"验证头身融合请正常发画面，用手机上的按键。试调不会验证融合。", 42, baseY + 296, C_TEXT2);
+    lineText(a, a.fSmall.Get(), L"预检、评估先停推理。试调、闭环和松键只测类别 2。F1 停止。", 42, baseY + 315, C_TEXT2);
+
     card(a, scaled(a, 640, baseY, 620, 340), L"自动调参 ·「试调并推荐」需先启动手机推理");
     button(a, scaled(a, 662, baseY + 44, 140, 32), L"试调并推荐", CMD_AUTO_TUNE_START, C_PRIMARY,
            !a.automation.tuning());
     button(a, scaled(a, 812, baseY + 44, 140, 32), L"停止本组试调", CMD_AUTO_TUNE_STOP, C_SURFACE2,
            a.automation.tuning());
-    button(a,scaled(a,966,baseY+44,137,32),L"144/165 闭环",CMD_BENCH,C_PRIMARY);
+    button(a,scaled(a,966,baseY+44,137,32),L"双档闭环",CMD_BENCH,C_PRIMARY);
     button(a,scaled(a,1110,baseY+44,130,32),L"实体松键",CMD_RELEASE_CHECK,C_SURFACE2);
     button(a,scaled(a,236,baseY+170,142,30),L"连接 KMBoxNet",CMD_KM,C_PRIMARY);
     button(a,scaled(a,388,baseY+170,166,30),L"240 FPS 吞吐",CMD_RATE,C_SURFACE2);
-    button(a,scaled(a,968,baseY+87,265,28),L"三模式对照 165 / 240",CMD_MODES,C_SURFACE2);
+    button(a,scaled(a,968,baseY+87,265,28),L"三模式对照 · 随主屏",CMD_MODES,C_SURFACE2);
     const automation::json::Value tune = a.automation.tuningStatus();
     const auto phase=tune.at("phase").asString("idle");
     std::wstring summary=phase=="starting"?L"正在检查手机":phase=="running"?L"正在试调":
@@ -2354,7 +2355,7 @@ static void handleCommand(App& a, int id) {
         if(!error.empty()) a.automation.log(utf8ToWide(error));
         break;
     }
-    case CMD_ASSESS: case CMD_BENCH: case CMD_RELEASE_CHECK: case CMD_RATE: case CMD_MODES: case CMD_KM_TUNE: {
+    case CMD_ADAPTIVE: case CMD_RATE_PLAN: case CMD_ASSESS: case CMD_BENCH: case CMD_RELEASE_CHECK: case CMD_RATE: case CMD_MODES: case CMD_KM_TUNE: {
         if(a.engine.running() || a.automation.calibrating() || a.automation.tuning() ||
            a.automation.targetVisible() || !a.jobs){
             setNotice(a,L"请先停止发射，关闭测试图和其他测试");break;
@@ -2364,7 +2365,7 @@ static void handleCommand(App& a, int id) {
         if(a.text[F_AUTO_IMAGE].empty()) break;
         if(!saveAutomationSettings(a,err)){showError(a,err);break;}
         try{
-            auto job=a.jobs->testFromGui(id==CMD_ASSESS?"assess":id==CMD_MODES?"modes":id==CMD_KM_TUNE?"tune":id==CMD_RATE?"throughput":id==CMD_BENCH?"loop":"release");
+            auto job=a.jobs->testFromGui(id==CMD_ADAPTIVE?"adaptive":id==CMD_RATE_PLAN?"rateplan":id==CMD_ASSESS?"assess":id==CMD_MODES?"modes":id==CMD_KM_TUNE?"tune":id==CMD_RATE?"throughput":id==CMD_BENCH?"loop":"release");
             if(job.contains("error"))setNotice(a,utf8ToWide(job.at("error").asString()));
             else setNotice(a,L"已开始测试，按 F1 或点取消测试可中止");
         }catch(const std::exception& e){setNotice(a,utf8ToWide(e.what()));}

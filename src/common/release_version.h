@@ -2,7 +2,7 @@
 #define LANSTREAM_RELEASE_VERSION_H
 #define LS_MAJOR 1
 #define LS_MINOR 27
-#define LS_PATCH 5
+#define LS_PATCH 33
 #define LS_STR_IMPL(n) #n
 #define LS_STR(n) LS_STR_IMPL(n)
 #define LANSTREAM_VERSION LS_STR(LS_MAJOR) "." LS_STR(LS_MINOR) "." LS_STR(LS_PATCH)

@@ -40,6 +40,10 @@ public:
     void setCrop(int side) { windowSize_=side+40; fixedViewport_=true; }
     void setPanGain(double gain) { panGain_ = gain; }
     void resetCamera();
+    void alignBitmap(POINT offset){
+        std::lock_guard<std::mutex> lock(mutex_);
+        alignment_=offset;
+    }
     void setFeedback(std::function<POINT()> source) {
         std::lock_guard<std::mutex> lock(mutex_); feedback_=std::move(source);
     }
@@ -55,6 +59,8 @@ public:
     SIZE imageSize() const { return {width_, height_}; }
 
 private:
+    POINT alignment_{};
+    LONG paintMotionX_=0;
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void run(std::promise<bool>& ready);
     void paint();
