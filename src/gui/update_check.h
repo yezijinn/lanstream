@@ -59,21 +59,15 @@ inline std::string fetchUpdatePage(const wchar_t* host, const wchar_t* path) {
 }
 
 inline int dateTag(std::string_view tag) {
-    if (tag.size() != 8 || tag.find_first_not_of("0123456789") != tag.npos) return 0;
+    if (tag.size() < 6 || tag.size() > 8 || tag.find_first_not_of("0123456789") != tag.npos) return 0;
     int value = 0;
     for (char digit : tag) value = value * 10 + digit - '0';
-    const int year = value / 10000;
-    const int month = value / 100 % 100;
-    const int day = value % 100;
-    constexpr int days[]{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    if (year < 1000 || month < 1 || month > 12 || day < 1) return 0;
-    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    return day <= days[month - 1] + (month == 2 && leap) ? value : 0;
+    return value;
 }
 
 inline int latestTag(const std::string& body, bool gitee) {
     static const std::regex html(
-        R"rx(yezijinn/lanstream/(?:tree|releases/tag)/([0-9]{8})(?:["'<>?#/\s]|$))rx", std::regex::icase);
+        R"rx(yezijinn/lanstream/(?:tree|releases/tag)/([0-9]{6,8})(?:["'<>?#/\s]|$))rx", std::regex::icase);
     static const std::regex json(R"rx("(?:[^"\\]|\\.)*"|[{}\[\]:,])rx");
     int latest = 0;
     if (!gitee) {
@@ -94,8 +88,8 @@ inline int latestTag(const std::string& body, bool gitee) {
             auto value = std::next(it);
             if (value != end && value->str() == ":" && ++value != end) {
                 const auto quoted = value->str();
-                if (quoted.size() == 10 && quoted.front() == '"' && quoted.back() == '"')
-                    latest = std::max(latest, dateTag(std::string_view(quoted).substr(1, 8)));
+                if (quoted.size() >= 8 && quoted.size() <= 10 && quoted.front() == '"' && quoted.back() == '"')
+                    latest = std::max(latest, dateTag(std::string_view(quoted).substr(1, quoted.size()-2)));
             }
         }
         previous = token.front();

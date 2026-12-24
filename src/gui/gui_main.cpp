@@ -236,7 +236,9 @@ struct App {
     enum class UpdateState { Idle, Checking, UpToDate, Available, NetworkError };
     UpdateState updateState = UpdateState::Idle;
     UpdateResult updateResult;
-    ULONGLONG updateStarted = 0;
+    ULONGLONG updateHighlightUntil = 0;
+    bool silentUpdate = false;
+    bool startupChecked = false;
     int tutorialTopic = -1;
     int yunmengMethod = 0;
     int ndiTutorialMethod = 0;
@@ -367,7 +369,7 @@ static void button(App& a, const D2D_RECT_F& r, const std::wstring& label, int i
                    IDWriteTextFormat* fmt = nullptr) {
     App& ap = a;
     reg(ap, r, id, Kind::Button, enabled, selected);
-    D2D1_COLOR_F fill = enabled ? bg : C_DISABLED;
+    D2D1_COLOR_F fill = (enabled || id == CMD_CHECK_UPDATE) ? bg : C_DISABLED;
     if (enabled && ap.hoverId == id) {
         // 暗色下 hover 只能整体调暗；0.85 与主色/成功/危险/信息的预计算 hover 一致。
         fill = D2D1::ColorF(fill.r * 0.85f, fill.g * 0.85f, fill.b * 0.85f);
@@ -1119,10 +1121,10 @@ static void drawSettingsPage(App& a) {
     button(a, scaled(a, 872, 400, 180, 40), L"打开日志目录", CMD_OPEN_LOGDIR, C_SURFACE2);
     button(a, scaled(a, 676, 456, 180, 40), L"关于", CMD_ABOUT, C_SURFACE2);
     button(a, scaled(a, 872, 456, 180, 40),
-           a.updateState == App::UpdateState::Checking ? L"检查中…" : L"检查更新",
+           !a.silentUpdate && a.updateState == App::UpdateState::Checking ? L"检查中…" : L"检查更新",
            CMD_CHECK_UPDATE,
-           a.updateState == App::UpdateState::Checking && GetTickCount64() - a.updateStarted < 3000
-               ? C_PRIMARY : C_SURFACE2, a.updateState != App::UpdateState::Checking);
+           GetTickCount64() < a.updateHighlightUntil
+               ? C_PRIMARY : C_SURFACE2, a.silentUpdate || a.updateState != App::UpdateState::Checking);
     lineText(a, a.fSmall.Get(), L"配置文件：" + guiConfigPath(), 676, 520, C_TEXT2);
     lineText(a, a.fSmall.Get(), L"只保存点击“保存配置”后的改动；注释可能丢失，键名保留。",
              676, 548, C_TEXT2);
@@ -2401,9 +2403,13 @@ static void handleCommand(App& a, int id) {
         if (a.updateState != App::UpdateState::Checking) a.updateState = App::UpdateState::Idle;
         break;
     case CMD_CHECK_UPDATE:
+        if (!a.silentUpdate && a.updateState == App::UpdateState::Checking) break;
+        a.startupChecked = true;
+        a.silentUpdate = false;
+        a.updateHighlightUntil = GetTickCount64() + 3000;
         if (a.updateState != App::UpdateState::Checking) {
             a.updateState = App::UpdateState::Checking;
-            a.updateStarted = GetTickCount64();
+
             a.updateFuture = std::async(std::launch::async, checkUpdates);
         }
         break;
@@ -2786,6 +2792,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_TIMER: {
         ++a.tickCount;
+        if (!a.startupChecked && a.tickCount >= 45) {
+            a.startupChecked = a.silentUpdate = true;
+            a.updateState = App::UpdateState::Checking;
+            a.updateFuture = std::async(std::launch::async, checkUpdates);
+        }
+        if (a.updateHighlightUntil && GetTickCount64() >= a.updateHighlightUntil) {
+            a.updateHighlightUntil = 0;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         if (a.ndiSearch.valid() && a.ndiSearch.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             std::pair<std::string, std::vector<std::string>> result;
             try {
@@ -2811,7 +2826,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        if (a.updateState == App::UpdateState::Checking && a.updateFuture.valid() &&
+        if (!a.infoModal && !a.errorModal && !a.wizardActive && a.tutorialTopic < 0 &&
+            a.updateState == App::UpdateState::Checking && a.updateFuture.valid() &&
             a.updateFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try { a.updateResult = a.updateFuture.get(); }
             catch (...) { a.updateResult = {}; }
@@ -2819,13 +2835,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const std::wstring current = L"你目前的版本：" + std::to_wstring(local) + L"\n";
             if (!a.updateResult.latest) {
                 a.updateState = App::UpdateState::NetworkError;
-                showInfo(a, L"提示", current + L"在线最新版本：访问 gitee.com / github.com 失败");
+                if (!a.silentUpdate) showInfo(a, L"提示", current + L"在线最新版本：访问 gitee.com / github.com 失败");
             } else if (a.updateResult.latest > local) {
                 a.updateState = App::UpdateState::Available;
                 showInfo(a, L"发现新版本", current + L"在线最新版本：" + std::to_wstring(a.updateResult.latest));
             } else {
                 a.updateState = App::UpdateState::UpToDate;
-                showInfo(a, L"提示", current + L"在线最新版本：" + std::to_wstring(a.updateResult.latest) + L"\n已是最新版本 无需更新");
+                if (!a.silentUpdate) showInfo(a, L"提示", current + L"在线最新版本：" + std::to_wstring(a.updateResult.latest) + L"\n已是最新版本 无需更新");
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
