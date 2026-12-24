@@ -1,6 +1,6 @@
 # 173 · 解码复核与八场景独立测试
 
-[网页手册](LanStream-tflite-guide.html#oneclick) · [Markdown 手册](LanStream-tflite-guide.md) · [上轮记录](267-neutral171.md)
+[网页手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html#oneclick) · [Markdown 手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md) · [上轮记录](267-neutral171.md)
 
 交付 LanStream 1.27.32 与 tflite 1.29.25。发射器重新构建签名。手机端本轮修改限测试代码，沿用已安装的签名 APK。
 

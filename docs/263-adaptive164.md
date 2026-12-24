@@ -1,6 +1,6 @@
 # 164 · 新手机自动选档和复测
 
-[网页版新手手册](LanStream-tflite-guide.html) · [Markdown 手册](LanStream-tflite-guide.md) · [八场景与 MAKCU 历史数据](262-margin161.md)
+[网页版新手手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html) · [Markdown 手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md) · [八场景与 MAKCU 历史数据](262-margin161.md)
 
 2026-12-22，LanStream 1.27.23，tflite 1.29.22，SM8550，TX30B 320。标准 JPEG 88，专用 UDP，手机调度 ROOT 状态 OFF。所有预检和设备评估均关闭鼠标输出。
 

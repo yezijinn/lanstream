@@ -1,5 +1,7 @@
 ## 内测 173
 
+[APP 新手手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html) 由 APP 仓库统一维护。需使用有访问权限的账号登录 [GitHub](https://github.com/yezijinn/tfliteaim/tree/main/docs) 或 [Gitee](https://gitee.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html)，下载 HTML 后用浏览器打开。也可直接阅读 [文字版](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md)。
+
 [2026-12-24 联调结果](275-mcp186.md) · LanStream 1.27.33 与 tflite 1.29.38。更新独立按键、类别阈值与试调断线保护。
 
 cross-grid-v5 在 MAKCU 即时模式低于 200 FPS 时保留初筛和复测均领先的组合。可选事件 decoder_confirmation、decoder_recheck 和 decoder_recovery 均为 20 秒补测。只有最终通过的 soak 才可用于推荐。cross-grid-v6 仅供离线审计实验数据。[实测](268-validation173.md)
@@ -92,10 +94,10 @@ MAKCU 即时模式的八场景试调增加两次不同倍率和位移上限的�
 
 使用 MAKCU 时先关输出，检查连接和实体按键。mouse_raw_move 的 sent 为 true 表示本次 USB 位移写完。它不能证明电脑已收到，超时后不要重复发送。日常收图无需打开手机网关。
 
-综合试调仍为 17 组加镜像复核。MAKCU 即时模式增加贴墙和综合误差的权重，微分增益试探改成 0.001 和 0.002。试调前备份配置，确认手机已保存后再决定是否应用。静止抖动先关输出看框，高速追不上先看收图，贴墙丢框先核对丢失等待。离线操作手册见同包 LanStream-tflite-guide.html。
+综合试调仍为 17 组加镜像复核。MAKCU 即时模式增加贴墙和综合误差的权重，微分增益试探改成 0.001 和 0.002。试调前备份配置，确认手机已保存后再决定是否应用。静止抖动先关输出看框，高速追不上先看收图，贴墙丢框先核对丢失等待。离线操作手册见 APP 仓库的 [HTML 手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html)。
 
 
-[新手操作手册 HTML](LanStream-tflite-guide.html) · [Markdown](LanStream-tflite-guide.md)
+[新手操作手册 HTML](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html) · [Markdown](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md)
 
 内测 152 · LanStream 1.27.12 搭配 tflite 1.29.20。仅在手机报告 MAKCU 即时模式时扩展八场景试调倍率至 0.3～1.2，再细调位移上限和控制参数。仍为 17 组加镜像复核，结果需在手机核对后应用。
 

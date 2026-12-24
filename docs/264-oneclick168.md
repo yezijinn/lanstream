@@ -1,6 +1,6 @@
 # 168 · 新设备一键调参验收
 
-[HTML 新手手册](LanStream-tflite-guide.html#oneclick) · [Markdown 手册](LanStream-tflite-guide.md) · [设备选档历史](263-adaptive164.md)
+[HTML 新手手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html#oneclick) · [Markdown 手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md) · [设备选档历史](263-adaptive164.md)
 
 ## 最终版结论
 

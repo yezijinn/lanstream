@@ -1,6 +1,6 @@
 # 171 · 新设备自动调参与实机验证
 
-[HTML 新手手册](LanStream-tflite-guide.html#oneclick) · [Markdown 手册](LanStream-tflite-guide.md) · [上版](266-repeat170.md)
+[HTML 新手手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html#oneclick) · [Markdown 手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md) · [上版](266-repeat170.md)
 
 LanStream 1.27.30 与 tflite 1.29.25。改动在电脑端调参和测试工具。手机沿用原签名包。没有修改模型、游戏设置或训练图片。
 
