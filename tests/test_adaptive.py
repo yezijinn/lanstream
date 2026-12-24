@@ -35,12 +35,12 @@ def test(job):
     reject('alignment',['offsetY'],900)
     reject('alignment',['dx'],999)
     paired=next(e for e in job["events"] if e["phase"]=="paired_result")
-    if paired["repeatPolicy"] in ("cross-grid-v4","cross-grid-v5","cross-grid-v6"):
+    if paired["repeatPolicy"] in ("cross-grid-v4","cross-grid-v5","cross-grid-v6","cross-grid-v7"):
         reject("paired_result",["cross","neutralGrid"],not paired["cross"]["neutralGrid"])
-    if paired["repeatPolicy"] in ("cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6"):
+    if paired["repeatPolicy"] in ("cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6","cross-grid-v7"):
         reject("paired_result",["cross","tests",0,"mirrored"],False)
         reject("paired_result",["cross","tests",-1,"gainY"],float('nan'))
-    if paired["repeatPolicy"] in ("cross-grid-v2","cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6"):
+    if paired["repeatPolicy"] in ("cross-grid-v2","cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6","cross-grid-v7"):
         for field in ("winner","margin","cost"):
             reject("paired_result",["cross",field],-1)
         for path,value in [(["candidate"],999),(["samples",2],0),(["score"],float('nan')),

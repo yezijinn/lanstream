@@ -3,6 +3,19 @@
 #include <cstdio>
 using namespace automation;
 int main(){
+    assert(cappedPeak({6,6,6,6,7,10},3)==7);
+    assert(cappedPeak({6,6,6,6,10,10},3)==10);
+    assert(cappedPeak({6,6,6,6,7,14},3)==11);
+    CrossRow reference;
+    reference.values[0]=1.05;
+    std::vector<CrossRow> picked;
+    reference.eligible=false;
+    includeReference(picked,{reference},1.05);
+    assert(picked.empty());
+    reference.eligible=true;
+    includeReference(picked,{reference},1.05);
+    includeReference(picked,{reference},1.05);
+    assert(picked.size()==1 && picked[0].center==-1);
     std::vector<CrossRow> rows;
     for(int i=0;i<5;++i){
         CrossRow r;

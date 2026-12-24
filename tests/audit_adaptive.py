@@ -10,7 +10,7 @@ def check(ok, reason):
         raise ValueError(reason)
 
 
-def validate_cross(cross, candidates, runs, robust, neutral=False, evidence=None, keep_leader=False, expand=False):
+def validate_cross(cross, candidates, runs, robust, neutral=False, evidence=None, keep_leader=False, expand=False, stable=False):
     from statistics import median
     def key(i):
         return tuple(runs[i]['params'][k] for k in ('sens','range','outputMax','kp','ki','kd'))
@@ -33,6 +33,10 @@ def validate_cross(cross, candidates, runs, robust, neutral=False, evidence=None
         return a[0]==1 and a[4]==a[5]==0
     if neutral:
         refIndex=next((i for i in indices if anchor(i)),None)
+        if refIndex is not None and refIndex not in finals:
+            finals.append(refIndex)
+    if stable:
+        refIndex=next((i for i in range(len(runs)//2) if i in indices and key(i)[0]==(1 if neutral else 1.05) and key(i)[4:]==(0,0)),None)
         if refIndex is not None and refIndex not in finals:
             finals.append(refIndex)
     if expand:
@@ -63,6 +67,11 @@ def validate_cross(cross, candidates, runs, robust, neutral=False, evidence=None
             combined=blend(median(normal),median(reverse))
             noise=2*median(abs(v-median(g)) for g in (normal,reverse) for v in g)
             tails=[max(one,two,*(t[k] for t in group)) for one,two,k in zip(metrics(a),metrics(b),('p95','over','fly','wall'))]
+        if stable:
+            tails=[]
+            for one,two,k,slack in zip(metrics(a),metrics(b),('p95','over','fly','wall'),(.5,3,.5,.5)):
+                values=sorted([one,two]+[t[k] for t in group])
+                tails.append(max(values[-2],values[-1]-slack))
         ranked.append((combined,key(i),i,tails,noise))
     check(len(ranked)>=2,'too few effective finalists')
     ranked.sort()
@@ -70,7 +79,7 @@ def validate_cross(cross, candidates, runs, robust, neutral=False, evidence=None
     margin=min(.15*ref[0],median(r[-1] for r in ranked))
     check(math.isclose(margin,cross['margin'],abs_tol=1e-6),'noise margin')
     eligible=[r for r in ranked if r[0]<=ref[0]+margin and all(x<=y+1 for x,y in zip(r[3],ref[3]))]
-    best=min(eligible,key=lambda r:-1 if neutral and anchor(r[2]) else center(r[2]))
+    best=min(eligible,key=lambda r:-1 if (neutral and anchor(r[2])) or (stable and r[2]==refIndex) else center(r[2]))
     if keep_leader and ref[2]==indices[0] and ref[0]<ranked[1][0]:
         best=ref
     check(best[2]+1==cross['winner'] and math.isclose(best[0],cross['cost'],abs_tol=1e-6),'cross winner')
@@ -115,12 +124,12 @@ def validate(job, *, evidence=None):
           sorted(events.index(x) for x in (soak,dev,desk,*aligned,paired,rec)), 'phase order')
     check(15<=rec['fps']==desk['fps']==paired['fps']<=dev['stable'] and
           desk['actualFps']>=.95*desk['fps'],'desktop supply')
-    check(paired['repeatPolicy'] in ('paired-grid-v1','cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6') and paired['mirrorOk'] and
+    check(paired['repeatPolicy'] in ('paired-grid-v1','cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6','cross-grid-v7') and paired['mirrorOk'] and
           paired['mirrorGainX']>0 and paired['mirrorGainY']>0 and
           paired['recommendationReady'] and not paired['applied'] and not paired['storedOnPhone'],'mirror')
     runs=paired['results']
-    cross=paired.get('cross') if paired['repeatPolicy'] in ('cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6') else None
-    if paired['repeatPolicy'] in ('cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6'):
+    cross=paired.get('cross') if paired['repeatPolicy'] in ('cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6','cross-grid-v7') else None
+    if paired['repeatPolicy'] in ('cross-grid-v2','cross-grid-v3','cross-grid-v4','cross-grid-v5','cross-grid-v6','cross-grid-v7'):
         check(cross and cross.get('tests'), 'missing cross validation')
     check(len(runs)+(len(cross['tests']) if cross else 0)==paired['progress']==paired['total'] and len(runs)>=2 and len(runs)%2==0, 'grid size')
     n=len(runs)//2
@@ -138,13 +147,16 @@ def validate(job, *, evidence=None):
             candidates.append((cost,i))
     cost,i=min(candidates)
     if cross:
-        v4=paired['repeatPolicy'] in ('cross-grid-v4','cross-grid-v5','cross-grid-v6')
+        v4=paired['repeatPolicy'] in ('cross-grid-v4','cross-grid-v5','cross-grid-v6','cross-grid-v7')
         neutral=v4 and paired['fps']>=200 and rec['report']['kind']=='makcu' and n==15
+        if paired['repeatPolicy']=='cross-grid-v7':
+            check(cross.get('stableGrid') and paired['fps']<240 and n==15 and rec['report']['kind']=='makcu','stable policy')
         if v4:
             check(cross.get('neutralGrid')==neutral,'neutral policy')
         cost,i=validate_cross(cross,candidates,runs,paired['repeatPolicy']!='cross-grid-v2',neutral,evidence,
             paired['repeatPolicy'] in ('cross-grid-v5','cross-grid-v6') and paired['fps']<200 and rec['report']['kind']=='makcu' and n==15,
-            paired['repeatPolicy']=='cross-grid-v6' and paired['fps']<200 and rec['report']['kind']=='makcu' and n==15)
+            paired['repeatPolicy']=='cross-grid-v6' and paired['fps']<200 and rec['report']['kind']=='makcu' and n==15,
+            paired['repeatPolicy']=='cross-grid-v7')
         check(math.isclose(cost,paired['bestRepeatScore'],abs_tol=1e-6),'final cost')
     check(paired['best']==runs[i]['params']==rec['report']['params'] and
           math.isclose(cost,rec['report']['score'],abs_tol=1e-6) and

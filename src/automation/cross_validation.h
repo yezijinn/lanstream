@@ -57,6 +57,21 @@ inline std::vector<CrossRow> shortlist(std::vector<CrossRow> rows,bool neutral=f
         if(r.values[0]==1. && r.values[4]==0 && r.values[5]==0)r.center=-1;
     return distinct;
 }
+// A common comparator must be measured, not selected from a previous run.
+inline void includeReference(std::vector<CrossRow>& finals,const std::vector<CrossRow>& grid,double gain){
+    for(const auto& row:grid){
+        if(!row.eligible || row.values[0]!=gain || row.values[4]!=0 || row.values[5]!=0)continue;
+        auto it=std::find_if(finals.begin(),finals.end(),[&](const auto& r){return r.values==row.values;});
+        if(it==finals.end()){finals.push_back(row);it=finals.end()-1;}
+        it->center=-1;
+        return;
+    }
+}
+// A single excursion still counts when it exceeds the next worst by more than slack.
+inline double cappedPeak(std::array<double,6> v,double slack){
+    std::sort(v.begin(),v.end());
+    return std::max(v[4],v[5]-slack);
+}
 inline CrossRow selectCross(std::vector<CrossRow> rows,double& margin,bool keepRepeatLeader=false){
     const auto early=rows.empty()?0:rows.front().index;
     rows.erase(std::remove_if(rows.begin(),rows.end(),[](const auto& r){return !r.eligible;}),rows.end());

@@ -66,6 +66,7 @@ bool Tuner::start(McpClient& phone, TargetScene& scene, const std::string& patte
         storedOnPhone_ = false;
         error_.clear();
         pattern_ = pattern; paired_=paired; neutralGrid_=paired && measuredRate>=200;
+        stableGrid_=paired && measuredRate>0 && measuredRate<240;
         durationMs_ = std::clamp(durationMs, pattern=="mixed"?6400:800, 15000);
         phase_ = "starting";
         progress_ = 0;
@@ -530,6 +531,14 @@ void Tuner::run() {
             track(row,a);track(row,b);grid.push_back(row);
         }
         auto finals=shortlist(grid,neutralGrid_ && immediateMakcu_);
+        const bool stable=stableGrid_ && immediateMakcu_ && dynamicGrid;
+        if(stable)includeReference(finals,grid,neutralGrid_?1.:1.05);
+        using Peaks=std::array<std::array<double,6>,4>;
+        std::vector<Peaks> peaks(finals.size());
+        auto observe=[&](std::size_t j,std::size_t slot,const TuneRun& run){
+            peaks[j][0][slot]=run.p95Error; peaks[j][1][slot]=run.overshoot;
+            peaks[j][2][slot]=run.stageP95[6]; peaks[j][3][slot]=run.stageP95[7];
+        };
         V audit=V::object();
         V tests=V::array();
         std::vector<std::array<double,4>> observations(finals.size());
@@ -555,6 +564,17 @@ void Tuner::run() {
             run.ok=true;
             if(dynamicGrid)finishScore(run);
             track(row,run);
+            if(stable){
+                observe(j,round,run);
+                if(round==3){
+                    observe(j,4,paired[row.index]);
+                    observe(j,5,paired[paired.size()-1-row.index]);
+                    row.tail=cappedPeak(peaks[j][0],.5);
+                    row.over=cappedPeak(peaks[j][1],3.);
+                    row.fly=cappedPeak(peaks[j][2],.5);
+                    row.wall=cappedPeak(peaks[j][3],.5);
+                }
+            }
             auto& obsScores=observations[j];
             obsScores[round]=run.score;
             if(round==3){
@@ -576,7 +596,8 @@ void Tuner::run() {
             ++progress_;
         }
         double margin=0;
-        auto pick=selectCross(finals,margin,!neutralGrid_ && immediateMakcu_);
+        auto pick=selectCross(finals,margin,!stable && !neutralGrid_ && immediateMakcu_);
+        audit["stableGrid"]=stable;
         audit["neutralGrid"]=neutralGrid_ && immediateMakcu_;
         best=paired[pick.index];
         auto& other=paired[paired.size()-1-pick.index];
@@ -657,7 +678,7 @@ json::Value Tuner::status() const {
     body["bestScore"] = best_.score;
     if(best_.repeatScore>=0){
         body["bestRepeatScore"]=best_.repeatScore;
-        body["repeatPolicy"]=paired_?"cross-grid-v5":"reference-v2";
+        body["repeatPolicy"]=paired_?(cross_.at("stableGrid").asBool()?"cross-grid-v7":"cross-grid-v5"):"reference-v2";
         if(paired_)body["cross"]=cross_;
         if(!paired_)body["repeatMargin"]=2.66;
     }

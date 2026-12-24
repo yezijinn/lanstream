@@ -1,5 +1,7 @@
 # LanStream · Windows
 
+[指针速度与六轮实测](docs/276-pointer187.md) · LanStream 1.27.34 与 tflite 1.29.38。200 FPS 两轮推荐一致，165 和 240 FPS 仍有差异。
+
 [APP 新手手册](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html) 由 APP 仓库统一维护。需使用有访问权限的账号登录 [GitHub](https://github.com/yezijinn/tfliteaim/tree/main/docs) 或 [Gitee](https://gitee.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.html)，下载 HTML 后用浏览器打开。也可直接阅读 [文字版](https://github.com/yezijinn/tfliteaim/blob/main/docs/LanStream-tflite-guide.md)。
 
 [2026-12-24 联调结果](docs/275-mcp186.md) · LanStream 1.27.33 与 tflite 1.29.38。更新独立按键、类别阈值与试调断线保护。

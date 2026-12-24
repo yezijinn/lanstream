@@ -63,7 +63,7 @@ public:
 
 private:
     void run();
-    bool paired_=false, neutralGrid_=false;
+    bool paired_=false, neutralGrid_=false, stableGrid_=false;
     bool measure(TuneRun& run, int durationMs, std::string* error, bool mirror=false);
     bool setParams(const TuneParams& params, std::string* error);
     void log(const std::wstring& text);

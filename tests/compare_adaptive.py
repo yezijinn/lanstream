@@ -15,6 +15,19 @@ def compare(first, second):
         rec = get(job, "recommendation")
         return (e["modelId"], e["refresh"], e["quality"], e["incremental"],
                 rec["fps"], rec["report"]["kind"])
+    def pointer(job):
+        stored = get(job, 'recommendation').get('pointer')
+        initial = [e for e in job['events'] if e['phase']=='pointer_start']
+        if stored is None and not initial:
+            return None
+        fields=('speed','acceleration','threshold1','threshold2')
+        if (not stored or len(initial)!=1 or not stored.get('available') or not initial[0].get('available')
+                or not all(type(stored.get(k)) is int and stored[k]==initial[0].get(k) for k in fields)
+                or not 1<=stored['speed']<=20):
+            raise ValueError('invalid or changed Windows pointer settings')
+        return tuple(stored[k] for k in fields)
+    if pointer(first)!=pointer(second):
+        raise ValueError('different Windows pointer settings')
     if key(first) != key(second):
         raise ValueError("different devices, settings or rate")
     if get(first, "paired_result")["qpc"] == get(second, "paired_result")["qpc"]:
@@ -38,7 +51,7 @@ def compare(first, second):
     modes=[get(job,"paired_result")["repeatPolicy"] for job in (first,second)]
     if modes[0]!=modes[1]:
         raise ValueError("different validation policies")
-    if modes[0] in ("cross-grid-v2","cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6"):
+    if modes[0] in ("cross-grid-v2","cross-grid-v3","cross-grid-v4","cross-grid-v5","cross-grid-v6","cross-grid-v7"):
         # A common finalist can still violate a guard in one independent job.
         shared=ev1.keys() & ev2.keys()
         good=[k for k in shared if ev1[k]["qualified"] and ev2[k]["qualified"]]

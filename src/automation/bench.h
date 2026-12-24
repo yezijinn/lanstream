@@ -10,6 +10,7 @@
 #include "tuner.h"
 #include "stability_trial.h"
 #include "tracking_hint.h"
+#include "pointer_settings.h"
 #include <functional>
 #include <cmath>
 
@@ -76,6 +77,14 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
     McpClient phone;
     PhoneTrial t(phone);
     const bool adaptive=mode=="adaptive";
+    const auto pointer=PointerSettings::read();
+    auto checkPointer=[&]{
+        const auto current=PointerSettings::read();
+        if(!pointer.matches(current)){
+            record("pointer_changed",current.describe());
+            throw std::runtime_error("鼠标速度或加速设置变化，无法比较本轮结果。请保持设置不变后重新调参。");
+        }
+    };
     V device;
     const bool modes=mode=="modes";
     const bool capacity=mode=="capacity";
@@ -194,12 +203,16 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
             return assess(ini,t,status,side,record,notice,fps,cancel,mode=="scheduler",rates);
         }
         if(adaptive){
+            check(pointer.valid,"无法读取系统指针设置，请返回本机桌面后重试");
+            record("pointer_start",pointer.describe());
+            notice(L"系统指针速度 "+std::to_wstring(pointer.speed)+(pointer.mouse[2]?L"/20 · 加速开":L"/20 · 加速关")+L" · 调参期间请保持不变");
             check(status.at("foreground").asBool() && !status.at("inference").at("running").asBool(true)
                 && !t.read("trigger").asBool(true),"请停推理、关闭扳机并保持手机在前台");
             check(mouse.at("trialLeaseMs").asInt()==1000 && mouse.at("buttonStamp").asInt(-1)>=0,
                 "请更新手机应用并连接支持按键保护的盒子");
             notice(L"一键调参 1/3 · 设备评估中，稍后会移动鼠标，F1 停止");
             assess(ini,t,status,side,record,notice,fps,cancel,false,rates,nullptr,&device);
+            checkPointer();
             checkTrialStop(cancel);
             const auto after=t.call("mouse_status");
             check(after.at("connected").asBool() && !after.at("output").asBool(true) &&
@@ -529,6 +542,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                     check(liveRate()>=fps*.95,"降档后供图仍不稳定，请关闭其他负载后重试");
                 }
                 auto healthy=[&](){
+                    checkPointer();
                     auto current=t.call("app_status");
                     const auto keys=t.call("mouse_status");
                     auto eventsSeen=raw->sum(rateBegin);
@@ -646,6 +660,7 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                 int last=-1;
                 while(paired.running()){
                     wait(100);
+                    checkPointer();
                     auto keys=raw->sum(rateBegin);
                     check(!keys.down && !keys.up && !keys.otherButtons,"检测到按键，已停止试调");
                     auto info=paired.status();
@@ -675,16 +690,18 @@ inline int benchmark(const IniStore& ini,const std::string& mode,Notice notice,c
                 report["kind"]=mouse.at("kind");report["source"]="grid";
                 report["params"]=result.at("best");report["score"]=result.at("bestRepeatScore");
                 auto recommendation=PhoneTrial::arg("report",report);
+                recommendation["pointer"]=pointer.describe();
                 recommendation["device"]=device;recommendation["applied"]=false;
                 checkpoint();
                 t.call("device_assessment",device);
                 checkpoint();
+                checkPointer();
                 bool stored=t.storeRecommendation(report);
                 recommendation["storedOnPhone"]=stored;
                 record("recommendation",recommendation);
                 check(stored,"手机未确认调参结果，请查看电脑报告");
                 record("completed");
-                notice(L"一键调参完成 · "+std::to_wstring(fps)+L" FPS，手机已保存建议，尚未应用");
+                notice(L"调参完成 · "+std::to_wstring(fps)+L" FPS · 指针 "+std::to_wstring(pointer.speed)+(pointer.mouse[2]?L"/20 加速开":L"/20 加速关")+L" · 建议未应用");
                 return 0;
             }
             bool hasTarget=false;
